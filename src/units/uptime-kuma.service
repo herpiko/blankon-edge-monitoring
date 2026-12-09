@@ -11,7 +11,8 @@ Type=simple
 DynamicUser=yes
 StateDirectory=uptime-kuma
 WorkingDirectory=/opt/uptime-kuma
-Environment=NODE_ENV=production DATA_DIR=/var/lib/uptime-kuma/ UPTIME_KUMA_PORT=3001
+# DynamicUser has no home directory, and Node.js needs one.
+Environment=NODE_ENV=production HOME=/var/lib/uptime-kuma DATA_DIR=/var/lib/uptime-kuma/ UPTIME_KUMA_PORT=3001
 EnvironmentFile=-/etc/blankon-edge-monitoring/uptime-kuma.env
 ExecStart=/usr/bin/node server/server.js
 Restart=on-failure

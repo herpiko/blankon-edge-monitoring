@@ -74,7 +74,7 @@ svc_units() {  # the units enable/disable acts on
 		mrtg)
 			echo blankon-mrtg.timer blankon-mrtg-web.service
 			# snmpd only if this tool installed it; otherwise it is the admin's.
-			pkg_listed snmpd "$MRTG_PKGS" && echo snmpd.service
+			if pkg_listed snmpd "$MRTG_PKGS"; then echo snmpd.service; fi
 			;;
 	esac
 }
@@ -85,11 +85,12 @@ is_installed() {
 		mrtg) [ -f "$CONF_DIR/mrtg.cfg" ] ;;
 	esac
 }
-is_enabled() { local u; u=$(svc_units "$1" | awk '{print $1}'); systemctl is-enabled -q "$u" 2>/dev/null; }
+main_unit() { svc_units "$1" | awk 'NR == 1 {print $1}'; }
+is_enabled() { systemctl is-enabled -q "$(main_unit "$1")" 2>/dev/null; }
 is_running() {
 	case $1 in
 		mrtg) systemctl is-active -q blankon-mrtg-web.service 2>/dev/null ;;
-		*) systemctl is-active -q "$(svc_units "$1" | awk '{print $1}')" 2>/dev/null ;;
+		*) systemctl is-active -q "$(main_unit "$1")" 2>/dev/null ;;
 	esac
 }
 svc_port() {
@@ -327,6 +328,21 @@ wait_port() {  # wait_port PORT SECONDS
 	return 1
 }
 
+wait_http() {  # wait_http UNIT PORT SECONDS: the service answers and stays up
+	local i code
+	for ((i = 0; i < $3; i += 2)); do
+		code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$2/" || true)
+		if [[ $code =~ ^[23] ]]; then
+			sleep 3
+			systemctl is-active -q "$1" && return 0
+		fi
+		sleep 2
+	done
+	echo "$1 does not answer on port $2 after $3 s"
+	journalctl -u "$1" -n 20 --no-pager -o cat || true
+	return 1
+}
+
 # ---- Pi-hole
 
 toml_list() { local d out=""; for d; do out+="${out:+, }\"$d\""; done; echo "[ $out ]"; }
@@ -359,7 +375,7 @@ EOF
 	pihole setpassword "$PIHOLE_PASSWORD" >/dev/null
 	systemctl enable pihole-FTL.service
 	wait_port 53 30
-	wait_port "$PIHOLE_PORT" 30
+	wait_http pihole-FTL.service "$PIHOLE_PORT" 60
 }
 
 uninstall_pihole() {
@@ -422,7 +438,7 @@ install_kuma() {
 	save_state
 	systemctl daemon-reload
 	systemctl enable --now uptime-kuma.service
-	wait_port "$KUMA_PORT" 90
+	wait_http uptime-kuma.service "$KUMA_PORT" 180
 }
 
 uninstall_kuma() {
@@ -520,7 +536,7 @@ EOF
 	LANG=C cfgmaker --global "WorkDir: $MRTG_HOME/www" \
 		--global "Options[_]: growright, bits" \
 		--global "EnableIPv6: no" \
-		--ifref=name --output="$cfg.new" "${targets[@]}"
+		--ifref=name --zero-speed=1000000000 --output="$cfg.new" "${targets[@]}"
 	mrtg_extra_targets "$comm" >> "$cfg.new"
 	chown root:"$MRTG_USER" "$cfg.new"
 	chmod 640 "$cfg.new"
@@ -538,7 +554,7 @@ EOF
 	# The first runs only create the log files and warn about it.
 	systemctl start blankon-mrtg.service || true
 	systemctl enable --now blankon-mrtg.timer blankon-mrtg-web.service
-	wait_port "$MRTG_PORT" 30
+	wait_http blankon-mrtg-web.service "$MRTG_PORT" 30
 }
 
 uninstall_mrtg() {
