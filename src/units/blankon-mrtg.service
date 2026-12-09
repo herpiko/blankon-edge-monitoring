@@ -1,0 +1,19 @@
+# Installed by blankon-edge-monitoring; run every 5 minutes by blankon-mrtg.timer.
+[Unit]
+Description=MRTG data collection
+Documentation=man:mrtg(1)
+After=network-online.target snmpd.service
+ConditionPathExists=/etc/blankon-edge-monitoring/mrtg.cfg
+
+[Service]
+Type=oneshot
+User=blankon-mrtg
+Group=blankon-mrtg
+Environment=LANG=C
+ExecStart=/usr/bin/mrtg --lock-file /var/lib/blankon-mrtg/mrtg.lock \
+	--confcache-file /var/lib/blankon-mrtg/mrtg.ok /etc/blankon-edge-monitoring/mrtg.cfg
+ProtectSystem=strict
+ReadWritePaths=/var/lib/blankon-mrtg
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

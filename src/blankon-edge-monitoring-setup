@@ -1,0 +1,743 @@
+#!/bin/bash
+# blankon-edge-monitoring-setup: install and manage Pi-hole, Uptime Kuma and
+# MRTG as plain systemd services (no containers), from a whiptail interface.
+#
+# First run: choose services, answer a few questions, install.
+# Later runs: show status, install the rest, enable/disable, or uninstall.
+set -u -o pipefail
+
+BACKTITLE="BlankOn Edge Monitoring"
+CONF_DIR=/etc/blankon-edge-monitoring
+STATE_DIR=/var/lib/blankon-edge-monitoring
+STATE=$STATE_DIR/state
+LOG=/var/log/blankon-edge-monitoring-setup.log
+SHARE=/usr/share/blankon-edge-monitoring
+
+PIHOLE_INSTALLER_URL=https://install.pi-hole.net
+PIHOLE_UNINSTALLER="/etc/.pihole/automated install/uninstall.sh"
+
+KUMA_DIR=/opt/uptime-kuma
+KUMA_REPO=louislam/uptime-kuma
+KUMA_FALLBACK_VERSION=2.5.13
+
+MRTG_USER=blankon-mrtg
+MRTG_HOME=/var/lib/blankon-mrtg
+SNMPD_DROPIN=/etc/snmp/snmpd.conf.d/blankon-edge-monitoring.conf
+
+SERVICES="pihole kuma mrtg"
+
+# Saved between runs in $STATE.
+STATE_VARS="PIHOLE_PORT PIHOLE_IFACE KUMA_PORT KUMA_VERSION KUMA_PKGS MRTG_PORT MRTG_PKGS MRTG_TARGETS"
+PIHOLE_PORT="" PIHOLE_IFACE="" KUMA_PORT="" KUMA_VERSION="" KUMA_PKGS=""
+MRTG_PORT="" MRTG_PKGS="" MRTG_TARGETS=""
+
+# Answers for the current run only.
+PIHOLE_DNS="" PIHOLE_PASSWORD="" PIHOLE_PW_GENERATED=0 DELETE_DATA=0
+
+# ---------------------------------------------------------------- helpers
+
+usage() {
+	cat <<EOF
+Usage: blankon-edge-monitoring-setup [--status]
+
+Without options, opens the setup interface (needs root).
+  --status   print the state of each service and exit
+EOF
+}
+
+# whiptail prints the answer on stderr; swap so $(wt ...) captures it.
+wt() { whiptail --backtitle "$BACKTITLE" "$@" 3>&1 1>&2 2>&3; }
+msg() { wt --title "$1" --msgbox "$2" "${3:-12}" "${4:-72}" || true; }
+
+load_state() { [ -r "$STATE" ] && . "$STATE"; return 0; }
+save_state() {
+	local v
+	install -d -m 755 "$STATE_DIR"
+	for v in $STATE_VARS; do printf '%s=%q\n' "$v" "${!v}"; done > "$STATE.new"
+	mv "$STATE.new" "$STATE"
+}
+
+svc_name() {
+	case $1 in pihole) echo "Pi-hole" ;; kuma) echo "Uptime Kuma" ;; mrtg) echo "MRTG" ;; esac
+}
+svc_desc() {
+	case $1 in
+		pihole) echo "Pi-hole (DNS ad blocker)" ;;
+		kuma) echo "Uptime Kuma (uptime monitor)" ;;
+		mrtg) echo "MRTG (traffic, load and memory graphs)" ;;
+	esac
+}
+svc_units() {  # the units enable/disable acts on
+	case $1 in
+		pihole) echo pihole-FTL.service ;;
+		kuma) echo uptime-kuma.service ;;
+		mrtg)
+			echo blankon-mrtg.timer blankon-mrtg-web.service
+			# snmpd only if this tool installed it; otherwise it is the admin's.
+			pkg_listed snmpd "$MRTG_PKGS" && echo snmpd.service
+			;;
+	esac
+}
+is_installed() {
+	case $1 in
+		pihole) [ -x /usr/local/bin/pihole ] || [ -x /usr/bin/pihole-FTL ] ;;
+		kuma) [ -f "$KUMA_DIR/server/server.js" ] ;;
+		mrtg) [ -f "$CONF_DIR/mrtg.cfg" ] ;;
+	esac
+}
+is_enabled() { local u; u=$(svc_units "$1" | awk '{print $1}'); systemctl is-enabled -q "$u" 2>/dev/null; }
+is_running() {
+	case $1 in
+		mrtg) systemctl is-active -q blankon-mrtg-web.service 2>/dev/null ;;
+		*) systemctl is-active -q "$(svc_units "$1" | awk '{print $1}')" 2>/dev/null ;;
+	esac
+}
+svc_port() {
+	case $1 in pihole) echo "${PIHOLE_PORT:-80}" ;; kuma) echo "${KUMA_PORT:-3001}" ;; mrtg) echo "${MRTG_PORT:-8080}" ;; esac
+}
+svc_url() {
+	local ip port path=/
+	ip=$(main_ip) port=$(svc_port "$1")
+	[ "$1" = pihole ] && path=/admin/
+	if [ "$port" = 80 ]; then echo "http://$ip$path"; else echo "http://$ip:$port$path"; fi
+}
+
+installed_list() { local s; for s in $SERVICES; do is_installed "$s" && echo "$s"; done; }
+missing_list() { local s; for s in $SERVICES; do is_installed "$s" || echo "$s"; done; }
+
+pkg_listed() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'ok installed'; }
+
+main_ip() {
+	local ip
+	ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+	echo "${ip:-$(hostname)}"
+}
+iface_ip() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}'; }
+iface_is_dhcp() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | grep -q dynamic; }
+default_iface() { ip -4 -o route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
+
+port_busy() { [ -n "$(ss -Hltn "sport = :$1" 2>/dev/null)" ]; }
+valid_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+valid_ipv4() {
+	local IFS=. o
+	[[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+	for o in $1; do [ "$o" -le 255 ] || return 1; done
+}
+free_port() {  # free_port PREFERRED FALLBACK...: first port nobody listens on
+	local p
+	for p; do port_busy "$p" || { echo "$p"; return; }; done
+	echo "$1"
+}
+random_string() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-12}"; }
+
+# ---------------------------------------------------------------- questions
+# Each returns 1 when the user cancels.
+
+ask_port() {  # ask_port VAR "Service" DEFAULT TAKEN...
+	local var=$1 what=$2 def=$3 p
+	shift 3
+	while :; do
+		p=$(wt --title "$what port" --inputbox \
+"Port for the $what web interface.\n\nOpen it later at http://$(main_ip):PORT" 11 64 "$def") || return 1
+		def=$p
+		if ! valid_port "$p"; then msg "Invalid port" "\"$p\" is not a port number (1-65535)."; continue; fi
+		if pkg_listed "$p" "$*"; then msg "Port taken" "Port $p is already chosen for another service."; continue; fi
+		if port_busy "$p"; then
+			msg "Port in use" "Something on this machine already listens on port $p:\n\n$(ss -Hltnp "sport = :$p" | awk '{print $4, $6}' | cut -c1-66 | head -3)\n\nChoose another port." 14 72
+			continue
+		fi
+		printf -v "$var" '%s' "$p"
+		return 0
+	done
+}
+
+ask_pihole() {
+	local taken=$1 items=() i ip choice def
+	# Interface: the one with the default route, or ask when there are several.
+	for i in $(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//'); do
+		[ "$i" = lo ] && continue
+		ip=$(iface_ip "$i")
+		[ -n "$ip" ] && items+=("$i" "$ip")
+	done
+	[ ${#items[@]} -gt 0 ] || { msg "No network" "No network interface has an IPv4 address. Connect the network first."; return 1; }
+	def=$(default_iface)
+	if [ ${#items[@]} -eq 2 ]; then
+		PIHOLE_IFACE=${items[0]}
+	else
+		PIHOLE_IFACE=$(wt --title "Pi-hole: network interface" --default-item "$def" --menu \
+"Pi-hole answers DNS queries arriving on this interface." 15 64 6 "${items[@]}") || return 1
+	fi
+	if iface_is_dhcp "$PIHOLE_IFACE"; then
+		msg "Pi-hole: fixed address needed" \
+"$PIHOLE_IFACE got $(iface_ip "$PIHOLE_IFACE") from DHCP.
+
+Devices will use this address as their DNS server, so it must not change. Reserve it in your router's DHCP settings (or give this machine a static address) before pointing devices at Pi-hole." 14 72
+	fi
+
+	choice=$(wt --title "Pi-hole: upstream DNS" --notags --menu \
+"Where Pi-hole sends the queries it does not block:" 15 64 5 \
+		cloudflare "Cloudflare (1.1.1.1, 1.0.0.1)" \
+		google "Google (8.8.8.8, 8.8.4.4)" \
+		quad9 "Quad9, filtered (9.9.9.9, 149.112.112.112)" \
+		custom "Other servers...") || return 1
+	case $choice in
+		cloudflare) PIHOLE_DNS="1.1.1.1 1.0.0.1" ;;
+		google) PIHOLE_DNS="8.8.8.8 8.8.4.4" ;;
+		quad9) PIHOLE_DNS="9.9.9.9 149.112.112.112" ;;
+		custom)
+			local d ok
+			PIHOLE_DNS=""
+			while :; do
+				PIHOLE_DNS=$(wt --title "Pi-hole: upstream DNS" --inputbox \
+"One or two IPv4 addresses, separated by a space:" 9 64 "$PIHOLE_DNS") || return 1
+				ok=1
+				[ -n "$PIHOLE_DNS" ] || ok=0
+				for d in $PIHOLE_DNS; do valid_ipv4 "$d" || ok=0; done
+				[ "$ok" -eq 1 ] && break
+				msg "Invalid address" "\"$PIHOLE_DNS\" is not a list of IPv4 addresses."
+			done
+			;;
+	esac
+
+	ask_port PIHOLE_PORT "Pi-hole" "$(free_port 80 8081 8090)" $taken || return 1
+
+	local p1 p2
+	while :; do
+		p1=$(wt --title "Pi-hole: admin password" --passwordbox \
+"Password for the Pi-hole web interface.\n\nLeave it empty to get a random one, shown at the end." 11 64) || return 1
+		if [ -z "$p1" ]; then
+			PIHOLE_PASSWORD=$(random_string 12) PIHOLE_PW_GENERATED=1
+			return 0
+		fi
+		p2=$(wt --title "Pi-hole: admin password" --passwordbox "Type the password again:" 9 64) || return 1
+		[ "$p1" = "$p2" ] && { PIHOLE_PASSWORD=$p1 PIHOLE_PW_GENERATED=0; return 0; }
+		msg "Passwords differ" "The two passwords are not the same. Try again."
+	done
+}
+
+ask_kuma() { ask_port KUMA_PORT "Uptime Kuma" "$(free_port 3001 3002 3003)" $1; }
+
+ask_mrtg() {
+	ask_port MRTG_PORT "MRTG" "$(free_port 8080 8082 8088)" $1 || return 1
+	local t ok
+	while :; do
+		MRTG_TARGETS=$(wt --title "MRTG: other devices" --inputbox \
+"MRTG graphs this machine. To also graph routers or switches, list them as COMMUNITY@ADDRESS separated by spaces (SNMP v1/v2c must be enabled on them), e.g.
+
+  public@192.168.18.1
+
+Leave empty for this machine only." 15 72 "$MRTG_TARGETS") || return 1
+		ok=1
+		for t in $MRTG_TARGETS; do [[ $t =~ ^[^@[:space:]]+@[A-Za-z0-9.:-]+$ ]] || ok=0; done
+		[ "$ok" -eq 1 ] && return 0
+		msg "Invalid device" "Write each device as COMMUNITY@ADDRESS, e.g. public@192.168.18.1"
+	done
+}
+
+# ---------------------------------------------------------------- jobs
+# Jobs run in a subshell behind a gauge, all output going to $LOG.
+
+JOB_N=1 JOB_I=0 GAUGE_FD="" GAUGE_PID="" POLICY_MADE=0 JOB_TMP=""
+
+progress() {  # progress PERCENT-OF-THIS-STEP TEXT
+	local pct=$(( (JOB_I * 100 + $1) / JOB_N ))
+	printf 'XXX\n%d\n%s\nXXX\n' "$pct" "$2" >&"$GAUGE_FD"
+	echo "==> $2"
+}
+
+job_exit() {
+	local rc=$?
+	set +e
+	[ "$POLICY_MADE" -eq 1 ] && rm -f /usr/sbin/policy-rc.d
+	[ -n "$JOB_TMP" ] && rm -rf "$JOB_TMP"
+	echo "=== exit $rc"
+	exec {GAUGE_FD}>&-
+	wait "$GAUGE_PID" 2>/dev/null
+	exec 1>&6 2>&7
+	exit "$rc"
+}
+
+run_job() {  # run_job TITLE STEP...: each STEP is a function name
+	local title=$1 rc
+	shift
+	install -d -m 755 "$(dirname "$LOG")"
+	echo "=== $(date '+%F %T') $title: $*" >>"$LOG"
+	(
+		set -e
+		JOB_N=$#
+		JOB_TMP=$(mktemp -d /tmp/blankon-edge-monitoring.XXXXXX)
+		exec 6>&1 7>&2
+		exec {GAUGE_FD}> >(whiptail --backtitle "$BACKTITLE" --title "$title" --gauge "Starting..." 9 76 0)
+		GAUGE_PID=$!
+		trap job_exit EXIT
+		exec >>"$LOG" 2>&1
+		for step; do "$step"; JOB_I=$((JOB_I + 1)); done
+		progress 0 "Done."
+	)
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		msg "$title failed" "Something went wrong. The last lines of $LOG:
+
+$(grep -v '^XXX' "$LOG" | tail -n 12 | cut -c1-70)" 22 76
+	fi
+	return "$rc"
+}
+
+# Keep services that apt installs from starting on their own; the steps
+# below configure them first and start what is needed.
+no_autostart() {
+	[ -e /usr/sbin/policy-rc.d ] && return 0
+	printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+	chmod 755 /usr/sbin/policy-rc.d
+	POLICY_MADE=1
+}
+allow_autostart() {
+	if [ "$POLICY_MADE" -eq 1 ]; then rm -f /usr/sbin/policy-rc.d; fi
+	POLICY_MADE=0
+}
+
+APT_UPDATED=0
+apt_install() {  # apt_install VAR PACKAGE...: installs what is missing, adds it to VAR
+	local var=$1 p new=()
+	shift
+	for p; do pkg_installed "$p" || new+=("$p"); done
+	[ ${#new[@]} -gt 0 ] || return 0
+	if [ "$APT_UPDATED" -eq 0 ]; then apt-get update; APT_UPDATED=1; fi
+	no_autostart
+	DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${new[@]}"
+	allow_autostart
+	printf -v "$var" '%s' "${!var:+${!var} }${new[*]}"
+	save_state
+}
+
+apt_remove() {  # apt_remove PACKAGE...: purge, then drop what only they needed
+	local p left=()
+	for p; do pkg_installed "$p" && left+=("$p"); done
+	if [ ${#left[@]} -gt 0 ]; then
+		DEBIAN_FRONTEND=noninteractive apt-get purge -y "${left[@]}"
+	fi
+	DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y
+}
+
+wait_port() {  # wait_port PORT SECONDS
+	local i
+	for ((i = 0; i < $2; i++)); do port_busy "$1" && return 0; sleep 1; done
+	echo "nothing listens on port $1 after $2 s"
+	return 1
+}
+
+# ---- Pi-hole
+
+toml_list() { local d out=""; for d; do out+="${out:+, }\"$d\""; done; echo "[ $out ]"; }
+
+install_pihole() {
+	progress 2 "Pi-hole: downloading the installer"
+	curl -fsSL "$PIHOLE_INSTALLER_URL" -o "$JOB_TMP/basic-install.sh"
+
+	# A pihole.toml already in place makes the official installer skip its
+	# own dialogs (--unattended); FTL fills in every other default.
+	progress 5 "Pi-hole: writing settings"
+	install -d -m 755 /etc/pihole
+	local web="${PIHOLE_PORT}o,[::]:${PIHOLE_PORT}o"
+	[ "$PIHOLE_PORT" = 80 ] && web="80o,443os,[::]:80o,[::]:443os"
+	# shellcheck disable=SC2086
+	cat > /etc/pihole/pihole.toml <<EOF
+[dns]
+  upstreams = $(toml_list $PIHOLE_DNS)
+  interface = "$PIHOLE_IFACE"
+
+[webserver]
+  port = "$web"
+EOF
+	save_state
+
+	progress 8 "Pi-hole: installing Pi-hole and its blocklists (a few minutes)"
+	bash "$JOB_TMP/basic-install.sh" --unattended </dev/null
+
+	progress 95 "Pi-hole: setting the web interface password"
+	pihole setpassword "$PIHOLE_PASSWORD" >/dev/null
+	systemctl enable pihole-FTL.service
+	wait_port 53 30
+	wait_port "$PIHOLE_PORT" 30
+}
+
+uninstall_pihole() {
+	progress 5 "Pi-hole: removing"
+	if [ -f "$PIHOLE_UNINSTALLER" ]; then
+		# The uninstaller asks "are you sure" (and about service overrides).
+		yes y | bash "$PIHOLE_UNINSTALLER" || true
+	fi
+	is_installed pihole && { echo "Pi-hole is still installed"; return 1; }
+	progress 80 "Pi-hole: removing packages it no longer needs"
+	DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y
+	PIHOLE_PORT="" PIHOLE_IFACE=""
+	save_state
+}
+
+# ---- Uptime Kuma
+
+install_kuma() {
+	progress 2 "Uptime Kuma: installing Node.js"
+	apt_install KUMA_PKGS nodejs iputils-ping
+
+	# npm is only needed once, to fetch the modules. Debian's npm package
+	# drags in ~300 node-* packages; npm's own release tarball bundles its
+	# dependencies, so run it from the job's temporary directory instead.
+	progress 15 "Uptime Kuma: downloading npm"
+	local npm_url
+	npm_url=$(curl -fsSL https://registry.npmjs.org/npm/latest \
+		| node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).dist.tarball')
+	echo "npm: $npm_url"
+	install -d "$JOB_TMP/npm" "$JOB_TMP/bin"
+	curl -fsSL "$npm_url" | tar -xz -C "$JOB_TMP/npm" --strip-components=1
+	printf '#!/bin/sh\nexec node %s/npm/bin/npm-cli.js "$@"\n' "$JOB_TMP" > "$JOB_TMP/bin/npm"
+	chmod 755 "$JOB_TMP/bin/npm"
+
+	progress 25 "Uptime Kuma: finding the latest release"
+	KUMA_VERSION=$(curl -fsSL "https://api.github.com/repos/$KUMA_REPO/releases/latest" \
+		| sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n1) || true
+	[ -n "$KUMA_VERSION" ] || KUMA_VERSION=$KUMA_FALLBACK_VERSION
+	echo "Uptime Kuma version: $KUMA_VERSION"
+
+	progress 30 "Uptime Kuma $KUMA_VERSION: downloading"
+	local dir=$KUMA_DIR.new
+	rm -rf "$dir"
+	install -d -m 755 "$dir"
+	curl -fsSL "https://github.com/$KUMA_REPO/archive/refs/tags/$KUMA_VERSION.tar.gz" \
+		| tar -xz -C "$dir" --strip-components=1
+
+	progress 40 "Uptime Kuma $KUMA_VERSION: installing Node.js modules (a few minutes)"
+	(cd "$dir" && PATH="$JOB_TMP/bin:$PATH" npm_config_cache="$JOB_TMP/npm-cache" \
+		npm ci --omit dev --no-audit --no-fund --no-update-notifier)
+	progress 85 "Uptime Kuma $KUMA_VERSION: downloading the web interface"
+	(cd "$dir" && node extra/download-dist.js)
+	[ -f "$dir/dist/index.html" ] || { echo "dist/ is missing"; return 1; }
+	rm -rf "$KUMA_DIR"
+	mv "$dir" "$KUMA_DIR"
+
+	progress 92 "Uptime Kuma: starting the service"
+	install -d -m 755 "$CONF_DIR"
+	printf 'UPTIME_KUMA_PORT=%s\n' "$KUMA_PORT" > "$CONF_DIR/uptime-kuma.env"
+	save_state
+	systemctl daemon-reload
+	systemctl enable --now uptime-kuma.service
+	wait_port "$KUMA_PORT" 90
+}
+
+uninstall_kuma() {
+	progress 5 "Uptime Kuma: stopping"
+	systemctl disable --now uptime-kuma.service || true
+	progress 20 "Uptime Kuma: removing files"
+	rm -rf "$KUMA_DIR" "$KUMA_DIR.new" "$CONF_DIR/uptime-kuma.env"
+	if [ "$DELETE_DATA" -eq 1 ]; then
+		rm -rf /var/lib/private/uptime-kuma /var/lib/uptime-kuma
+	fi
+	progress 40 "Uptime Kuma: removing Node.js"
+	# shellcheck disable=SC2086
+	apt_remove $KUMA_PKGS
+	KUMA_PORT="" KUMA_VERSION="" KUMA_PKGS=""
+	save_state
+}
+
+# ---- MRTG
+
+mrtg_extra_targets() {  # load and memory graphs of this machine
+	local comm=$1 host mem
+	host=$(hostname)
+	mem=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+	cat <<EOF
+
+### Added by blankon-edge-monitoring-setup: load and memory of this machine
+
+Target[localhost_load]: .1.3.6.1.4.1.2021.10.1.5.1&.1.3.6.1.4.1.2021.10.1.5.2:$comm@127.0.0.1
+Title[localhost_load]: CPU load -- $host
+PageTop[localhost_load]: <h1>CPU load average x 100 -- $host</h1>
+MaxBytes[localhost_load]: 100000
+Options[localhost_load]: gauge, nopercent, growright, integer
+YLegend[localhost_load]: Load x 100
+ShortLegend[localhost_load]: &nbsp;
+LegendI[localhost_load]: 1 min:&nbsp;
+LegendO[localhost_load]: 5 min:&nbsp;
+Legend1[localhost_load]: Load average over 1 minute, x 100
+Legend2[localhost_load]: Load average over 5 minutes, x 100
+
+Target[localhost_mem]: .1.3.6.1.4.1.2021.4.6.0&.1.3.6.1.4.1.2021.4.5.0:$comm@127.0.0.1
+Title[localhost_mem]: Memory -- $host
+PageTop[localhost_mem]: <h1>Memory (kB) -- $host</h1>
+MaxBytes[localhost_mem]: $mem
+Options[localhost_mem]: gauge, growright, integer
+YLegend[localhost_mem]: kB
+ShortLegend[localhost_mem]: kB
+kMG[localhost_mem]: k,M,G,T
+LegendI[localhost_mem]: Available:&nbsp;
+LegendO[localhost_mem]: Total:&nbsp;
+Legend1[localhost_mem]: Available memory
+Legend2[localhost_mem]: Total memory
+EOF
+}
+
+install_mrtg() {
+	progress 2 "MRTG: installing mrtg, snmpd and lighttpd"
+	apt_install MRTG_PKGS mrtg snmpd lighttpd
+	# Our own lighttpd instance serves the graphs; the stock one would sit on
+	# port 80, where Pi-hole may want to be.
+	if pkg_listed lighttpd "$MRTG_PKGS"; then
+		systemctl disable --now lighttpd.service || true
+	fi
+
+	progress 40 "MRTG: configuring snmpd"
+	install -d -m 755 "$CONF_DIR"
+	local comm
+	if [ -s "$CONF_DIR/snmp-community" ]; then
+		comm=$(cat "$CONF_DIR/snmp-community")
+	else
+		comm=$(random_string 20)
+		(umask 077 && echo "$comm" > "$CONF_DIR/snmp-community")
+	fi
+	install -d -m 755 "$(dirname "$SNMPD_DROPIN")"
+	(umask 077 && cat > "$SNMPD_DROPIN" <<EOF
+# Written by blankon-edge-monitoring-setup: read-only access for MRTG on
+# this machine only.
+rocommunity $comm 127.0.0.1
+EOF
+	)
+	if ! grep -qs '^[[:space:]]*includeDir[[:space:]]*/etc/snmp/snmpd.conf.d' /etc/snmp/snmpd.conf; then
+		printf '\n# Added by blankon-edge-monitoring-setup\nincludeDir /etc/snmp/snmpd.conf.d\n' >> /etc/snmp/snmpd.conf
+	fi
+	systemctl enable snmpd.service
+	systemctl restart snmpd.service
+	sleep 2
+
+	progress 55 "MRTG: finding network interfaces"
+	if ! id "$MRTG_USER" >/dev/null 2>&1; then
+		useradd --system --home-dir "$MRTG_HOME" --no-create-home \
+			--shell /usr/sbin/nologin --comment "MRTG (blankon-edge-monitoring)" "$MRTG_USER"
+	fi
+	install -d -m 755 -o "$MRTG_USER" -g "$MRTG_USER" "$MRTG_HOME" "$MRTG_HOME/www"
+	local cfg=$CONF_DIR/mrtg.cfg targets=("$comm@127.0.0.1") t
+	for t in $MRTG_TARGETS; do targets+=("$t"); done
+	LANG=C cfgmaker --global "WorkDir: $MRTG_HOME/www" \
+		--global "Options[_]: growright, bits" \
+		--global "EnableIPv6: no" \
+		--ifref=name --output="$cfg.new" "${targets[@]}"
+	mrtg_extra_targets "$comm" >> "$cfg.new"
+	chown root:"$MRTG_USER" "$cfg.new"
+	chmod 640 "$cfg.new"
+	mv "$cfg.new" "$cfg"
+
+	progress 75 "MRTG: building the index page"
+	LANG=C indexmaker --output="$MRTG_HOME/www/index.html" \
+		--title="MRTG -- $(hostname)" --columns=1 "$cfg"
+	chown "$MRTG_USER:$MRTG_USER" "$MRTG_HOME/www/index.html"
+
+	progress 85 "MRTG: starting the timer and the web server"
+	sed "s/@PORT@/$MRTG_PORT/g" "$SHARE/mrtg-lighttpd.conf" > "$CONF_DIR/mrtg-lighttpd.conf"
+	save_state
+	systemctl daemon-reload
+	# The first runs only create the log files and warn about it.
+	systemctl start blankon-mrtg.service || true
+	systemctl enable --now blankon-mrtg.timer blankon-mrtg-web.service
+	wait_port "$MRTG_PORT" 30
+}
+
+uninstall_mrtg() {
+	progress 5 "MRTG: stopping"
+	systemctl disable --now blankon-mrtg.timer blankon-mrtg-web.service || true
+	systemctl stop blankon-mrtg.service || true
+	progress 15 "MRTG: removing settings"
+	rm -f "$CONF_DIR/mrtg.cfg" "$CONF_DIR/mrtg-lighttpd.conf" "$CONF_DIR/snmp-community" "$SNMPD_DROPIN"
+	if pkg_installed snmpd && ! pkg_listed snmpd "$MRTG_PKGS"; then
+		systemctl try-restart snmpd.service || true
+	fi
+	if [ "$DELETE_DATA" -eq 1 ]; then
+		rm -rf "$MRTG_HOME"
+		userdel "$MRTG_USER" 2>/dev/null || true
+	fi
+	progress 30 "MRTG: removing packages"
+	# shellcheck disable=SC2086
+	apt_remove $MRTG_PKGS
+	MRTG_PORT="" MRTG_PKGS="" MRTG_TARGETS=""
+	save_state
+}
+
+# ---------------------------------------------------------------- screens
+
+status_text() {
+	local s line
+	for s in $SERVICES; do
+		line=$(printf '%-12s' "$(svc_name "$s")")
+		if ! is_installed "$s"; then
+			line+="not installed"
+		else
+			is_enabled "$s" && line+="enabled,  " || line+="disabled, "
+			is_running "$s" && line+="running   " || line+="stopped   "
+			line+=$(svc_url "$s")
+		fi
+		echo "$line"
+	done
+}
+
+screen_status() { msg "Status" "$(status_text)\n\nLog: $LOG" 14 76; }
+
+screen_install() {
+	local missing items=() s chosen taken=""
+	missing=$(missing_list)
+	[ -n "$missing" ] || { msg "Install" "All services are installed."; return 0; }
+	for s in $missing; do items+=("$s" "$(svc_desc "$s")" ON); done
+	chosen=$(wt --title "Install services" --notags --separate-output --checklist \
+"Choose the services to install (Space toggles, Enter confirms).
+
+They run directly under systemd, no containers." 14 70 3 "${items[@]}") || return 0
+	chosen=$(echo $chosen)
+	[ -n "$chosen" ] || return 0
+
+	# Ports already used by installed services are off-limits too.
+	for s in $(installed_list); do taken+=" $(svc_port "$s")"; done
+	for s in $chosen; do
+		case $s in
+			pihole) ask_pihole "$taken" || return 0; taken+=" $PIHOLE_PORT 53" ;;
+			kuma) ask_kuma "$taken" || return 0; taken+=" $KUMA_PORT" ;;
+			mrtg) ask_mrtg "$taken" || return 0; taken+=" $MRTG_PORT" ;;
+		esac
+	done
+
+	local text="These services will be installed:\n"
+	for s in $chosen; do
+		case $s in
+			pihole) text+="\n  Pi-hole       DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE")), web port $PIHOLE_PORT\n                upstream DNS ${PIHOLE_DNS// /, }" ;;
+			kuma) text+="\n  Uptime Kuma   latest release, port $KUMA_PORT" ;;
+			mrtg) text+="\n  MRTG          this machine${MRTG_TARGETS:+ + $MRTG_TARGETS}, port $MRTG_PORT" ;;
+		esac
+	done
+	text+="\n\nThis downloads from the BlankOn archive"
+	pkg_listed pihole "$chosen" && text+=", Pi-hole's site"
+	pkg_listed kuma "$chosen" && text+=", GitHub and npm"
+	text+=".\n\nInstall now?"
+	wt --title "Ready to install" --yesno "$text" 16 78 || return 0
+
+	local steps=()
+	for s in $chosen; do steps+=("install_$s"); done
+	run_job "Installing" "${steps[@]}" || return 0
+
+	text="Installed:\n"
+	for s in $chosen; do text+="\n  $(printf '%-12s' "$(svc_name "$s")") $(svc_url "$s")"; done
+	if pkg_listed pihole "$chosen"; then
+		text+="\n\nPi-hole web password: "
+		[ "$PIHOLE_PW_GENERATED" -eq 1 ] && text+="$PIHOLE_PASSWORD  (write it down)" || text+="the one you chose"
+		text+="\nChange it any time with: sudo pihole setpassword"
+		text+="\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$PIHOLE_IFACE")."
+	fi
+	pkg_listed kuma "$chosen" && text+="\n\nUptime Kuma asks you to create its admin account on first visit."
+	pkg_listed mrtg "$chosen" && text+="\n\nMRTG draws its first graph points after 10 minutes."
+	msg "Installation complete" "$text" 22 76
+}
+
+screen_enable() {
+	local installed items=() s chosen
+	installed=$(installed_list)
+	for s in $installed; do
+		is_enabled "$s" && items+=("$s" "$(svc_desc "$s")" ON) || items+=("$s" "$(svc_desc "$s")" OFF)
+	done
+	chosen=$(wt --title "Enable or disable" --notags --separate-output --checklist \
+"Checked services run now and start at boot. Unchecked ones are stopped and stay off; their settings and data are kept." 14 72 3 "${items[@]}") || return 0
+	chosen=$(echo $chosen)
+	local changes=""
+	for s in $installed; do
+		if pkg_listed "$s" "$chosen"; then
+			is_enabled "$s" && is_running "$s" || changes+=" +$s"
+		else
+			is_enabled "$s" || is_running "$s" && changes+=" -$s"
+		fi
+	done
+	[ -n "$changes" ] || { msg "Enable or disable" "Nothing to change."; return 0; }
+	if pkg_listed -pihole "$changes"; then
+		wt --title "Disable Pi-hole?" --yesno \
+"Devices that use this machine as their DNS server lose name resolution while Pi-hole is off.\n\nDisable it anyway?" 11 70 || return 0
+	fi
+	local c u
+	for c in $changes; do
+		s=${c#?}
+		# shellcheck disable=SC2046
+		if [ "${c:0:1}" = + ]; then
+			systemctl enable --now $(svc_units "$s") >>"$LOG" 2>&1
+		else
+			systemctl disable --now $(svc_units "$s") >>"$LOG" 2>&1
+			[ "$s" = mrtg ] && systemctl stop blankon-mrtg.service >>"$LOG" 2>&1
+		fi
+	done
+	screen_status
+}
+
+screen_uninstall() {
+	local installed items=() s chosen names=""
+	installed=$(installed_list)
+	for s in $installed; do items+=("$s" "$(svc_desc "$s")" OFF); done
+	chosen=$(wt --title "Uninstall" --notags --separate-output --checklist \
+"Choose the services to remove (Space toggles, Enter confirms)." 13 70 3 "${items[@]}") || return 0
+	chosen=$(echo $chosen)
+	[ -n "$chosen" ] || return 0
+	for s in $chosen; do names+="${names:+, }$(svc_name "$s")"; done
+
+	DELETE_DATA=0
+	local data_q=""
+	pkg_listed kuma "$chosen" && data_q+="\n  Uptime Kuma: monitors, history and accounts"
+	pkg_listed mrtg "$chosen" && data_q+="\n  MRTG: the collected graphs"
+	if [ -n "$data_q" ]; then
+		if wt --title "Delete data?" --defaultno --yesno \
+"Also delete the data?$data_q\n\nChoose No to keep it for a later reinstall." 13 70; then
+			DELETE_DATA=1
+		fi
+	fi
+	local warn=""
+	pkg_listed pihole "$chosen" && warn="\n\nPi-hole is removed completely, settings and statistics included. Devices using it as DNS server must be switched to another one."
+	wt --title "Uninstall" --defaultno --yesno "Remove $names?$warn" 13 72 || return 0
+
+	local steps=()
+	for s in $chosen; do steps+=("uninstall_$s"); done
+	run_job "Uninstalling" "${steps[@]}" || return 0
+	msg "Uninstalled" "Removed: $names."
+}
+
+main_menu() {
+	local items choice
+	while :; do
+		load_state
+		if [ -z "$(installed_list)" ]; then
+			screen_install
+			[ -n "$(installed_list)" ] || return 0
+			continue
+		fi
+		items=(status "Show status and addresses")
+		[ -n "$(missing_list)" ] && items+=(install "Install more services")
+		items+=(enable "Enable or disable services" uninstall "Uninstall services" quit "Quit")
+		choice=$(wt --title "Monitoring services" --notags --menu \
+"$(status_text)" 16 78 5 "${items[@]}") || return 0
+		case $choice in
+			status) screen_status ;;
+			install) screen_install ;;
+			enable) screen_enable ;;
+			uninstall) screen_uninstall ;;
+			quit) return 0 ;;
+		esac
+	done
+}
+
+# ---------------------------------------------------------------- main
+
+case ${1:-} in
+	-h|--help) usage; exit 0 ;;
+	--status) load_state; status_text; exit 0 ;;
+	"") ;;
+	*) usage >&2; exit 2 ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+	echo "blankon-edge-monitoring-setup: run it as root: sudo blankon-edge-monitoring-setup" >&2
+	exit 1
+fi
+[ -t 0 ] && [ -t 1 ] || { echo "blankon-edge-monitoring-setup: needs a terminal" >&2; exit 1; }
+
+main_menu
+clear
+status_text

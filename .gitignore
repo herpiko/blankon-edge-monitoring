@@ -1,0 +1,7 @@
+/build/
+/debian/.debhelper/
+/debian/blankon-edge-monitoring/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/*.substvars
+/debian/*.debhelper*

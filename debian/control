@@ -1,0 +1,30 @@
+Source: blankon-edge-monitoring
+Section: admin
+Priority: optional
+Maintainer: BlankOn Developers <blankon-dev@googlegroups.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: blankon-edge-monitoring
+Architecture: all
+Depends: ${misc:Depends},
+         bash,
+         ca-certificates,
+         curl,
+         iproute2,
+         passwd,
+         systemd,
+         tar,
+         whiptail
+Description: monitoring services for BlankOn Edge, set up from a TUI
+ Provides blankon-edge-monitoring-setup, a text interface that installs
+ and manages three services directly under systemd, without containers:
+ .
+  * Pi-hole: network-wide DNS ad blocker with a web interface
+  * Uptime Kuma: uptime monitor for hosts and web services
+  * MRTG: traffic, load and memory graphs from SNMP
+ .
+ Running the tool again lets you install more services, enable or
+ disable them, or uninstall some or all of them. The services themselves
+ are downloaded or installed from the archive when you choose them.

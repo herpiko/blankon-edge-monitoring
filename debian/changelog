@@ -1,0 +1,7 @@
+blankon-edge-monitoring (0.1.0) sinambung; urgency=medium
+
+  * Initial release: blankon-edge-monitoring-setup installs, enables,
+    disables and removes Pi-hole, Uptime Kuma and MRTG as plain systemd
+    services.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Wed, 09 Dec 2026 10:00:00 +0700
