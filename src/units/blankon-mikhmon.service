@@ -1,0 +1,26 @@
+# Installed by blankon-edge-monitoring; enabled by blankon-edge-monitoring-setup.
+[Unit]
+Description=Mikhmon MikroTik hotspot monitor
+Documentation=https://github.com/laksa19/mikhmonv3
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/blankon-edge-monitoring/mikhmon-lighttpd.conf
+
+[Service]
+Type=simple
+User=blankon-mikhmon
+Group=blankon-mikhmon
+RuntimeDirectory=blankon-mikhmon
+ExecStart=/usr/sbin/lighttpd -D -f /etc/blankon-edge-monitoring/mikhmon-lighttpd.conf
+Restart=on-failure
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+# Mikhmon writes its config.php, logos and voucher templates.
+ReadWritePaths=/opt/mikhmon
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

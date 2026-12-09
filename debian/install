@@ -4,3 +4,5 @@ src/units/blankon-mrtg.service usr/lib/systemd/system
 src/units/blankon-mrtg.timer usr/lib/systemd/system
 src/units/blankon-mrtg-web.service usr/lib/systemd/system
 src/conf/mrtg-lighttpd.conf usr/share/blankon-edge-monitoring
+src/units/blankon-mikhmon.service usr/lib/systemd/system
+src/conf/mikhmon-lighttpd.conf usr/share/blankon-edge-monitoring

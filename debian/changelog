@@ -1,3 +1,18 @@
+blankon-edge-monitoring (0.2.0) sinambung; urgency=medium
+
+  * New service: Mikhmon (MikroTik hotspot monitor), with its admin account
+    and optionally a first router set up from the TUI.
+  * New "Change settings" screen: reads the current settings of installed
+    services and changes them in place (ports, Pi-hole DNS, interface and
+    password, Mikhmon admin, MRTG devices) without reinstalling.
+  * Pi-hole: upstream DNS prefilled with 1.1.1.1; "/" redirects to /admin/.
+  * Uptime Kuma: npm from its release tarball instead of Debian's npm.
+  * Packages installed by the tool are tracked in one list, so a package
+    shared by two services (lighttpd) stays while one of them remains.
+  * MRTG is listed last.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 00:47:00 +0700
+
 blankon-edge-monitoring (0.1.0) sinambung; urgency=medium
 
   * Initial release: blankon-edge-monitoring-setup installs, enables,

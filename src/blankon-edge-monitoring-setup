@@ -1,9 +1,12 @@
 #!/bin/bash
-# blankon-edge-monitoring-setup: install and manage Pi-hole, Uptime Kuma and
-# MRTG as plain systemd services (no containers), from a whiptail interface.
+# blankon-edge-monitoring-setup: install and manage Pi-hole, Uptime Kuma, MRTG
+# and Mikhmon as plain systemd services (no containers), from a whiptail
+# interface.
 #
 # First run: choose services, answer a few questions, install.
 # Later runs: show status, install the rest, enable/disable, or uninstall.
+# State variables are read and written by name, through $STATE_VARS.
+# shellcheck disable=SC2034
 set -u -o pipefail
 
 BACKTITLE="BlankOn Edge Monitoring"
@@ -24,15 +27,24 @@ MRTG_USER=blankon-mrtg
 MRTG_HOME=/var/lib/blankon-mrtg
 SNMPD_DROPIN=/etc/snmp/snmpd.conf.d/blankon-edge-monitoring.conf
 
-SERVICES="pihole kuma mrtg"
+MIKHMON_DIR=/opt/mikhmon
+MIKHMON_REPO=laksa19/mikhmonv3
+MIKHMON_USER=blankon-mikhmon
+MIKHMON_SAVED=/var/lib/blankon-mikhmon/saved
 
-# Saved between runs in $STATE.
-STATE_VARS="PIHOLE_PORT PIHOLE_IFACE KUMA_PORT KUMA_VERSION KUMA_PKGS MRTG_PORT MRTG_PKGS MRTG_TARGETS"
-PIHOLE_PORT="" PIHOLE_IFACE="" KUMA_PORT="" KUMA_VERSION="" KUMA_PKGS=""
-MRTG_PORT="" MRTG_PKGS="" MRTG_TARGETS=""
+SERVICES="pihole kuma mikhmon mrtg"
+
+# Saved between runs in $STATE. OURS_PKGS: archive packages this tool
+# installed (only those are ever removed again).
+STATE_VARS="PIHOLE_PORT PIHOLE_IFACE KUMA_PORT KUMA_VERSION MRTG_PORT MRTG_TARGETS MIKHMON_PORT MIKHMON_VERSION OURS_PKGS"
+PIHOLE_PORT="" PIHOLE_IFACE="" KUMA_PORT="" KUMA_VERSION=""
+MRTG_PORT="" MRTG_TARGETS="" MIKHMON_PORT="" MIKHMON_VERSION="" OURS_PKGS=""
+KUMA_PKGS="" MRTG_PKGS=""  # 0.1.0 state files kept these per service
 
 # Answers for the current run only.
 PIHOLE_DNS="" PIHOLE_PASSWORD="" PIHOLE_PW_GENERATED=0 DELETE_DATA=0
+MIKHMON_ADMIN="" MIKHMON_PASSWORD="" MIKHMON_PW_GENERATED=0 MIKHMON_REUSE=0
+ROUTER_NAME="" ROUTER_ADDR="" ROUTER_USER="" ROUTER_PASSWORD="" ROUTER_HOTSPOT="" ROUTER_DNSNAME=""
 
 # ---------------------------------------------------------------- helpers
 
@@ -49,7 +61,15 @@ EOF
 wt() { whiptail --backtitle "$BACKTITLE" "$@" 3>&1 1>&2 2>&3; }
 msg() { wt --title "$1" --msgbox "$2" "${3:-12}" "${4:-72}" || true; }
 
-load_state() { [ -r "$STATE" ] && . "$STATE"; return 0; }
+load_state() {
+	[ -r "$STATE" ] && . "$STATE"
+	# Migrate 0.1.0's per-service package lists.
+	if [ -n "$KUMA_PKGS$MRTG_PKGS" ]; then
+		OURS_PKGS=$(echo $OURS_PKGS $KUMA_PKGS $MRTG_PKGS)
+		KUMA_PKGS="" MRTG_PKGS=""
+	fi
+	return 0
+}
 save_state() {
 	local v
 	install -d -m 755 "$STATE_DIR"
@@ -58,13 +78,21 @@ save_state() {
 }
 
 svc_name() {
-	case $1 in pihole) echo "Pi-hole" ;; kuma) echo "Uptime Kuma" ;; mrtg) echo "MRTG" ;; esac
+	case $1 in pihole) echo "Pi-hole" ;; kuma) echo "Uptime Kuma" ;; mrtg) echo "MRTG" ;; mikhmon) echo "Mikhmon" ;; esac
 }
 svc_desc() {
 	case $1 in
 		pihole) echo "Pi-hole (DNS ad blocker)" ;;
 		kuma) echo "Uptime Kuma (uptime monitor)" ;;
 		mrtg) echo "MRTG (traffic, load and memory graphs)" ;;
+		mikhmon) echo "Mikhmon (MikroTik hotspot monitor)" ;;
+	esac
+}
+svc_needs() {  # archive packages a service uses
+	case $1 in
+		kuma) echo nodejs npm iputils-ping ;;
+		mrtg) echo mrtg snmpd lighttpd ;;
+		mikhmon) echo lighttpd php-cgi php-cli ;;
 	esac
 }
 svc_units() {  # the units enable/disable acts on
@@ -74,8 +102,9 @@ svc_units() {  # the units enable/disable acts on
 		mrtg)
 			echo blankon-mrtg.timer blankon-mrtg-web.service
 			# snmpd only if this tool installed it; otherwise it is the admin's.
-			if pkg_listed snmpd "$MRTG_PKGS"; then echo snmpd.service; fi
+			if pkg_listed snmpd "$OURS_PKGS"; then echo snmpd.service; fi
 			;;
+		mikhmon) echo blankon-mikhmon.service ;;
 	esac
 }
 is_installed() {
@@ -83,6 +112,7 @@ is_installed() {
 		pihole) [ -x /usr/local/bin/pihole ] || [ -x /usr/bin/pihole-FTL ] ;;
 		kuma) [ -f "$KUMA_DIR/server/server.js" ] ;;
 		mrtg) [ -f "$CONF_DIR/mrtg.cfg" ] ;;
+		mikhmon) [ -f "$MIKHMON_DIR/admin.php" ] ;;
 	esac
 }
 main_unit() { svc_units "$1" | awk 'NR == 1 {print $1}'; }
@@ -94,7 +124,12 @@ is_running() {
 	esac
 }
 svc_port() {
-	case $1 in pihole) echo "${PIHOLE_PORT:-80}" ;; kuma) echo "${KUMA_PORT:-3001}" ;; mrtg) echo "${MRTG_PORT:-8080}" ;; esac
+	case $1 in
+		pihole) echo "${PIHOLE_PORT:-80}" ;;
+		kuma) echo "${KUMA_PORT:-3001}" ;;
+		mrtg) echo "${MRTG_PORT:-8080}" ;;
+		mikhmon) echo "${MIKHMON_PORT:-8085}" ;;
+	esac
 }
 svc_url() {
 	local ip port path=/
@@ -106,6 +141,13 @@ svc_url() {
 installed_list() { local s; for s in $SERVICES; do is_installed "$s" && echo "$s"; done; }
 missing_list() { local s; for s in $SERVICES; do is_installed "$s" || echo "$s"; done; }
 
+join_and() {  # join_and A B C -> "A, B and C"
+	local out=$1
+	shift
+	while [ $# -gt 1 ]; do out+=", $1"; shift; done
+	[ $# -eq 1 ] && out+=" and $1"
+	echo "$out"
+}
 pkg_listed() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
 pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'ok installed'; }
 
@@ -135,6 +177,7 @@ random_string() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-12}"; }
 # ---------------------------------------------------------------- questions
 # Each returns 1 when the user cancels.
 
+ASK_PORT_OWN=""  # the port the service being changed already uses
 ask_port() {  # ask_port VAR "Service" DEFAULT TAKEN...
 	local var=$1 what=$2 def=$3 p
 	shift 3
@@ -144,7 +187,7 @@ ask_port() {  # ask_port VAR "Service" DEFAULT TAKEN...
 		def=$p
 		if ! valid_port "$p"; then msg "Invalid port" "\"$p\" is not a port number (1-65535)."; continue; fi
 		if pkg_listed "$p" "$*"; then msg "Port taken" "Port $p is already chosen for another service."; continue; fi
-		if port_busy "$p"; then
+		if [ "$p" != "$ASK_PORT_OWN" ] && port_busy "$p"; then
 			msg "Port in use" "Something on this machine already listens on port $p:\n\n$(ss -Hltnp "sport = :$p" | awk '{print $4, $6}' | cut -c1-66 | head -3)\n\nChoose another port." 14 72
 			continue
 		fi
@@ -153,17 +196,16 @@ ask_port() {  # ask_port VAR "Service" DEFAULT TAKEN...
 	done
 }
 
-ask_pihole() {
-	local taken=$1 items=() i ip def
-	# Interface: the one with the default route, or ask when there are several.
+ask_pihole_iface() {  # [force]: also ask when there is only one interface
+	local items=() i ip def
 	for i in $(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//'); do
 		[ "$i" = lo ] && continue
 		ip=$(iface_ip "$i")
 		[ -n "$ip" ] && items+=("$i" "$ip")
 	done
 	[ ${#items[@]} -gt 0 ] || { msg "No network" "No network interface has an IPv4 address. Connect the network first."; return 1; }
-	def=$(default_iface)
-	if [ ${#items[@]} -eq 2 ]; then
+	def=${PIHOLE_IFACE:-$(default_iface)}
+	if [ ${#items[@]} -eq 2 ] && [ "${1:-}" != force ]; then
 		PIHOLE_IFACE=${items[0]}
 	else
 		PIHOLE_IFACE=$(wt --title "Pi-hole: network interface" --default-item "$def" --menu \
@@ -175,57 +217,138 @@ ask_pihole() {
 
 Devices will use this address as their DNS server, so it must not change. Reserve it in your router's DHCP settings (or give this machine a static address) before pointing devices at Pi-hole." 14 72
 	fi
+}
 
-	# Default Cloudflare; any IPv4 servers may be typed instead.
-	local d ok
-	PIHOLE_DNS=${PIHOLE_DNS:-1.1.1.1}
+ask_pihole_dns() {  # default Cloudflare; any IPv4 servers may be typed instead
+	local d ok v=${PIHOLE_DNS:-1.1.1.1}
 	while :; do
-		PIHOLE_DNS=$(wt --title "Pi-hole: upstream DNS" --inputbox \
+		v=$(wt --title "Pi-hole: upstream DNS" --inputbox \
 "Pi-hole blocks ads itself and asks this DNS server for every other name.
 
 The default is Cloudflare. Other choices: 8.8.8.8 (Google), 9.9.9.9 (Quad9, also blocks malware) or your router's address. Several servers: separate them with spaces.
 
-You can change this later in Pi-hole's web interface (Settings > DNS)." 16 72 "$PIHOLE_DNS") || return 1
+You can change this later here or in Pi-hole's web interface (Settings > DNS)." 16 72 "$v") || return 1
 		ok=1
-		[ -n "$PIHOLE_DNS" ] || ok=0
-		for d in $PIHOLE_DNS; do valid_ipv4 "$d" || ok=0; done
-		[ "$ok" -eq 1 ] && break
-		msg "Invalid address" "\"$PIHOLE_DNS\" is not a list of IPv4 addresses, e.g. 1.1.1.1 or 1.1.1.1 1.0.0.1"
+		[ -n "$v" ] || ok=0
+		for d in $v; do valid_ipv4 "${d%#*}" || ok=0; done
+		if [ "$ok" -eq 1 ]; then PIHOLE_DNS=$(echo $v); return 0; fi
+		msg "Invalid address" "\"$v\" is not a list of IPv4 addresses, e.g. 1.1.1.1 or 1.1.1.1 1.0.0.1"
 	done
+}
 
-	ask_port PIHOLE_PORT "Pi-hole" "$(free_port 80 8081 8090)" $taken || return 1
-
-	local p1 p2
-	while :; do
-		p1=$(wt --title "Pi-hole: admin password" --passwordbox \
-"Password for the Pi-hole web interface.\n\nLeave it empty to get a random one, shown at the end." 11 64) || return 1
-		if [ -z "$p1" ]; then
-			PIHOLE_PASSWORD=$(random_string 12) PIHOLE_PW_GENERATED=1
-			return 0
-		fi
-		p2=$(wt --title "Pi-hole: admin password" --passwordbox "Type the password again:" 9 64) || return 1
-		[ "$p1" = "$p2" ] && { PIHOLE_PASSWORD=$p1 PIHOLE_PW_GENERATED=0; return 0; }
-		msg "Passwords differ" "The two passwords are not the same. Try again."
-	done
+ask_pihole() {
+	ask_pihole_iface || return 1
+	ask_pihole_dns || return 1
+	ask_port PIHOLE_PORT "Pi-hole" "$(free_port 80 8081 8090)" $1 || return 1
+	ask_password PIHOLE_PASSWORD "Pi-hole: admin password" "Password for the Pi-hole web interface."
 }
 
 ask_kuma() { ask_port KUMA_PORT "Uptime Kuma" "$(free_port 3001 3002 3003)" $1; }
 
-ask_mrtg() {
-	ask_port MRTG_PORT "MRTG" "$(free_port 8080 8082 8088)" $1 || return 1
-	local t ok
+ask_mrtg_targets() {
+	local t ok v=$MRTG_TARGETS
 	while :; do
-		MRTG_TARGETS=$(wt --title "MRTG: other devices" --inputbox \
+		v=$(wt --title "MRTG: other devices" --inputbox \
 "MRTG graphs this machine. To also graph routers or switches, list them as COMMUNITY@ADDRESS separated by spaces (SNMP v1/v2c must be enabled on them), e.g.
 
   public@192.168.18.1
 
-Leave empty for this machine only." 15 72 "$MRTG_TARGETS") || return 1
+Leave empty for this machine only." 15 72 "$v") || return 1
 		ok=1
-		for t in $MRTG_TARGETS; do [[ $t =~ ^[^@[:space:]]+@[A-Za-z0-9.:-]+$ ]] || ok=0; done
-		[ "$ok" -eq 1 ] && return 0
+		for t in $v; do [[ $t =~ ^[^@[:space:]\']+@[A-Za-z0-9.:-]+$ ]] || ok=0; done
+		if [ "$ok" -eq 1 ]; then MRTG_TARGETS=$(echo $v); return 0; fi
 		msg "Invalid device" "Write each device as COMMUNITY@ADDRESS, e.g. public@192.168.18.1"
 	done
+}
+
+ask_mrtg() {
+	ask_port MRTG_PORT "MRTG" "$(free_port 8080 8082 8088)" $1 || return 1
+	ask_mrtg_targets
+}
+
+ask_text() {  # ask_text VAR TITLE TEXT DEFAULT REGEX HINT [height]
+	local v=$4
+	while :; do
+		v=$(wt --title "$2" --inputbox "$3" "${7:-10}" 72 "$v") || return 1
+		[[ $v =~ $5 ]] && { printf -v "$1" '%s' "$v"; return 0; }
+		msg "Invalid value" "$6"
+	done
+}
+
+ask_password() {  # ask_password VAR TITLE TEXT: empty = random; sets ${VAR}_GENERATED
+	local p1 p2
+	while :; do
+		p1=$(wt --title "$2" --passwordbox "$3\n\nLeave it empty to get a random one, shown at the end." 11 64) || return 1
+		if [ -z "$p1" ]; then
+			printf -v "$1" '%s' "$(random_string 12)"
+			printf -v "${1%_PASSWORD}_PW_GENERATED" 1
+			return 0
+		fi
+		p2=$(wt --title "$2" --passwordbox "Type the password again:" 9 64) || return 1
+		if [ "$p1" = "$p2" ]; then
+			printf -v "$1" '%s' "$p1"
+			printf -v "${1%_PASSWORD}_PW_GENERATED" 0
+			return 0
+		fi
+		msg "Passwords differ" "The two passwords are not the same. Try again."
+	done
+}
+
+router_reachable() {  # router_reachable HOST[:PORT]
+	local host=${1%:*} port=8728
+	[ "$host" != "$1" ] && port=${1##*:}
+	timeout 4 bash -c ": </dev/tcp/$host/$port" 2>/dev/null
+}
+
+ask_mikhmon() {
+	ask_port MIKHMON_PORT "Mikhmon" "$(free_port 8085 8086 8087)" $1 || return 1
+	MIKHMON_REUSE=0
+	if [ -f "$MIKHMON_SAVED/config.php" ] && wt --title "Mikhmon: earlier settings" --yesno \
+"Mikhmon was installed before and its settings were kept: the admin account and the routers.\n\nUse them again?" 11 70; then
+		MIKHMON_REUSE=1
+		return 0
+	fi
+
+	local name_re='^[A-Za-z0-9._-]{1,32}$'
+	ask_text MIKHMON_ADMIN "Mikhmon: admin account" \
+"User name for logging in to Mikhmon (not the router's account):" \
+		"${MIKHMON_ADMIN:-mikhmon}" "$name_re" "Use 1-32 letters, digits, dots, dashes or underscores." || return 1
+	ask_password MIKHMON_PASSWORD "Mikhmon: admin password" "Password for the Mikhmon user $MIKHMON_ADMIN." || return 1
+
+	ROUTER_NAME=""
+	wt --title "Mikhmon: MikroTik router" --yesno \
+"Add a MikroTik router now?
+
+Mikhmon talks to the router through the RouterOS API (port 8728). Enable it on the router first: IP > Services > api, or
+  /ip service enable api
+
+You can also add routers later in Mikhmon's web interface." 15 72 || return 0
+
+	ask_text ROUTER_NAME "Router: name" "A short name for this router, shown in Mikhmon:" \
+		"${ROUTER_NAME:-MikroTik}" '^[A-Za-z0-9_-]{1,32}$' "Use 1-32 letters, digits, dashes or underscores, no spaces." || return 1
+	while :; do
+		ask_text ROUTER_ADDR "Router: address" \
+"IP address or host name of the router. Add :PORT if its API does not listen on 8728, e.g. 192.168.88.1:8729." \
+			"${ROUTER_ADDR:-192.168.88.1}" '^[A-Za-z0-9.-]+(:[0-9]{1,5})?$' "Write an address like 192.168.88.1 or 192.168.88.1:8728." || return 1
+		router_reachable "$ROUTER_ADDR" && break
+		local api_port=8728
+		[[ $ROUTER_ADDR == *:* ]] && api_port=${ROUTER_ADDR##*:}
+		wt --title "Router not reachable" --defaultno --yesno \
+"Nothing answers at ${ROUTER_ADDR%:*}, API port $api_port.
+
+Check the address, that the API service is enabled on the router (IP > Services > api) and that its 'Available From' allows this machine ($(main_ip)).
+
+Use this address anyway?" 15 72 && break
+	done
+	ask_text ROUTER_USER "Router: API user" "RouterOS user Mikhmon logs in with (it needs read and write rights for the hotspot):" \
+		"${ROUTER_USER:-admin}" "$name_re" "Use letters, digits, dots, dashes or underscores." || return 1
+	ROUTER_PASSWORD=$(wt --title "Router: API password" --passwordbox "Password of the RouterOS user $ROUTER_USER:" 9 64) || return 1
+	ask_text ROUTER_HOTSPOT "Router: hotspot name" "Name of the hotspot, printed on vouchers:" \
+		"${ROUTER_HOTSPOT:-$ROUTER_NAME Hotspot}" '^[A-Za-z0-9 ._-]{1,40}$' "Use 1-40 letters, digits, spaces, dots, dashes or underscores." || return 1
+	ask_text ROUTER_DNSNAME "Router: hotspot DNS name" \
+"DNS name of the hotspot login page (IP > Hotspot > Server Profiles > DNS Name), printed on vouchers. May be empty." \
+		"$ROUTER_DNSNAME" '^[A-Za-z0-9.-]{0,63}$' "Use a host name like hotspot.lan, or leave it empty." 11 || return 1
+	return 0
 }
 
 # ---------------------------------------------------------------- jobs
@@ -291,26 +414,45 @@ allow_autostart() {
 }
 
 APT_UPDATED=0
-apt_install() {  # apt_install VAR PACKAGE...: installs what is missing, adds it to VAR
-	local var=$1 p new=()
-	shift
-	for p; do pkg_installed "$p" || new+=("$p"); done
+apt_install() {  # apt_install SERVICE: install what the service needs and is missing
+	local p new=()
+	for p in $(svc_needs "$1"); do
+		[ "$p" = npm ] && continue  # listed for removal only (0.1.0 installed it)
+		pkg_installed "$p" || new+=("$p")
+	done
 	[ ${#new[@]} -gt 0 ] || return 0
 	if [ "$APT_UPDATED" -eq 0 ]; then apt-get update; APT_UPDATED=1; fi
 	no_autostart
 	DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${new[@]}"
 	allow_autostart
-	printf -v "$var" '%s' "${!var:+${!var} }${new[*]}"
+	OURS_PKGS=$(echo $OURS_PKGS "${new[@]}")
 	save_state
+	# Our own lighttpd instances serve MRTG and Mikhmon; the stock one would
+	# sit on port 80, where Pi-hole may want to be.
+	if pkg_listed lighttpd "${new[*]}"; then systemctl disable --now lighttpd.service || true; fi
 }
 
-apt_remove() {  # apt_remove PACKAGE...: purge, then drop what only they needed
-	local p left=()
-	for p; do pkg_installed "$p" && left+=("$p"); done
+apt_remove() {  # apt_remove SERVICE: purge what this tool installed for it alone
+	local p s keep left=() ours=""
+	for p in $(svc_needs "$1"); do
+		pkg_listed "$p" "$OURS_PKGS" || continue
+		keep=0
+		for s in $SERVICES; do
+			[ "$s" != "$1" ] && is_installed "$s" && pkg_listed "$p" "$(svc_needs "$s")" && keep=1
+		done
+		if [ "$keep" -eq 0 ]; then
+			pkg_installed "$p" && left+=("$p")
+		else
+			echo "keeping $p: another service uses it"
+		fi
+	done
 	if [ ${#left[@]} -gt 0 ]; then
 		DEBIAN_FRONTEND=noninteractive apt-get purge -y "${left[@]}"
 	fi
 	DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y
+	for p in $OURS_PKGS; do pkg_listed "$p" "${left[*]}" || ours+=" $p"; done
+	OURS_PKGS=$(echo $ours)
+	save_state
 }
 
 wait_port() {  # wait_port PORT SECONDS
@@ -336,6 +478,25 @@ wait_http() {  # wait_http UNIT PORT SECONDS: the service answers and stays up
 }
 
 # ---- Pi-hole
+
+# Pi-hole v6 serves its interface only under /admin/ and answers "/" with
+# a 404 page; put a redirect there unless something else already is.
+PIHOLE_REDIRECT_MARK="blankon-edge-monitoring: redirect to /admin/"
+pihole_root_redirect() {
+	local root f
+	root=$(ftl_get webserver.paths.webroot)
+	f=${root:-/var/www/html}/index.html
+	[ -e "$f" ] && ! grep -qs "$PIHOLE_REDIRECT_MARK" "$f" && return 0
+	install -d -m 755 "$(dirname "$f")"
+	cat > "$f" <<EOF
+<!DOCTYPE html>
+<!-- $PIHOLE_REDIRECT_MARK -->
+<html><head><meta http-equiv="refresh" content="0; url=/admin/"><title>Pi-hole</title></head>
+<body><a href="/admin/">Pi-hole admin interface</a></body></html>
+EOF
+	# FTL serves only /admin/ unless told to serve the whole web root.
+	[ "$(ftl_get webserver.serve_all)" = true ] || pihole-FTL --config webserver.serve_all true >/dev/null
+}
 
 toml_list() { local d out=""; for d; do out+="${out:+, }\"$d\""; done; echo "[ $out ]"; }
 
@@ -363,6 +524,8 @@ EOF
 	progress 8 "Pi-hole: installing Pi-hole and its blocklists (a few minutes)"
 	bash "$JOB_TMP/basic-install.sh" --unattended </dev/null
 
+	pihole_root_redirect
+
 	progress 95 "Pi-hole: setting the web interface password"
 	pihole setpassword "$PIHOLE_PASSWORD" >/dev/null
 	systemctl enable pihole-FTL.service
@@ -377,6 +540,7 @@ uninstall_pihole() {
 		yes y | bash "$PIHOLE_UNINSTALLER" || true
 	fi
 	is_installed pihole && { echo "Pi-hole is still installed"; return 1; }
+	grep -qs "$PIHOLE_REDIRECT_MARK" /var/www/html/index.html && rm -f /var/www/html/index.html
 	progress 80 "Pi-hole: removing packages it no longer needs"
 	DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y
 	PIHOLE_PORT="" PIHOLE_IFACE=""
@@ -387,7 +551,7 @@ uninstall_pihole() {
 
 install_kuma() {
 	progress 2 "Uptime Kuma: installing Node.js"
-	apt_install KUMA_PKGS nodejs iputils-ping
+	apt_install kuma
 
 	# npm is only needed once, to fetch the modules. Debian's npm package
 	# drags in ~300 node-* packages; npm's own release tarball bundles its
@@ -442,9 +606,8 @@ uninstall_kuma() {
 		rm -rf /var/lib/private/uptime-kuma /var/lib/uptime-kuma
 	fi
 	progress 40 "Uptime Kuma: removing Node.js"
-	# shellcheck disable=SC2086
-	apt_remove $KUMA_PKGS
-	KUMA_PORT="" KUMA_VERSION="" KUMA_PKGS=""
+	KUMA_PORT="" KUMA_VERSION=""
+	apt_remove kuma
 	save_state
 }
 
@@ -487,12 +650,7 @@ EOF
 
 install_mrtg() {
 	progress 2 "MRTG: installing mrtg, snmpd and lighttpd"
-	apt_install MRTG_PKGS mrtg snmpd lighttpd
-	# Our own lighttpd instance serves the graphs; the stock one would sit on
-	# port 80, where Pi-hole may want to be.
-	if pkg_listed lighttpd "$MRTG_PKGS"; then
-		systemctl disable --now lighttpd.service || true
-	fi
+	apt_install mrtg
 
 	progress 40 "MRTG: configuring snmpd"
 	install -d -m 755 "$CONF_DIR"
@@ -523,21 +681,7 @@ EOF
 			--shell /usr/sbin/nologin --comment "MRTG (blankon-edge-monitoring)" "$MRTG_USER"
 	fi
 	install -d -m 755 -o "$MRTG_USER" -g "$MRTG_USER" "$MRTG_HOME" "$MRTG_HOME/www"
-	local cfg=$CONF_DIR/mrtg.cfg targets=("$comm@127.0.0.1") t
-	for t in $MRTG_TARGETS; do targets+=("$t"); done
-	LANG=C cfgmaker --global "WorkDir: $MRTG_HOME/www" \
-		--global "Options[_]: growright, bits" \
-		--global "EnableIPv6: no" \
-		--ifref=name --zero-speed=1000000000 --output="$cfg.new" "${targets[@]}"
-	mrtg_extra_targets "$comm" >> "$cfg.new"
-	chown root:"$MRTG_USER" "$cfg.new"
-	chmod 640 "$cfg.new"
-	mv "$cfg.new" "$cfg"
-
-	progress 75 "MRTG: building the index page"
-	LANG=C indexmaker --output="$MRTG_HOME/www/index.html" \
-		--title="MRTG -- $(hostname)" --columns=1 "$cfg"
-	chown "$MRTG_USER:$MRTG_USER" "$MRTG_HOME/www/index.html"
+	mrtg_build_config
 
 	progress 85 "MRTG: starting the timer and the web server"
 	sed "s/@PORT@/$MRTG_PORT/g" "$SHARE/mrtg-lighttpd.conf" > "$CONF_DIR/mrtg-lighttpd.conf"
@@ -549,13 +693,32 @@ EOF
 	wait_http blankon-mrtg-web.service "$MRTG_PORT" 30
 }
 
+mrtg_build_config() {  # mrtg.cfg for this machine plus $MRTG_TARGETS, and the index page
+	local comm cfg=$CONF_DIR/mrtg.cfg t
+	comm=$(cat "$CONF_DIR/snmp-community")
+	local targets=("$comm@127.0.0.1")
+	for t in $MRTG_TARGETS; do targets+=("$t"); done
+	LANG=C cfgmaker --global "WorkDir: $MRTG_HOME/www" \
+		--global "Options[_]: growright, bits" \
+		--global "EnableIPv6: no" \
+		--ifref=name --zero-speed=1000000000 --output="$cfg.new" "${targets[@]}"
+	mrtg_extra_targets "$comm" >> "$cfg.new"
+	chown root:"$MRTG_USER" "$cfg.new"
+	chmod 640 "$cfg.new"
+	mv "$cfg.new" "$cfg"
+
+	LANG=C indexmaker --output="$MRTG_HOME/www/index.html" \
+		--title="MRTG -- $(hostname)" --columns=1 "$cfg"
+	chown "$MRTG_USER:$MRTG_USER" "$MRTG_HOME/www/index.html"
+}
+
 uninstall_mrtg() {
 	progress 5 "MRTG: stopping"
 	systemctl disable --now blankon-mrtg.timer blankon-mrtg-web.service || true
 	systemctl stop blankon-mrtg.service || true
 	progress 15 "MRTG: removing settings"
 	rm -f "$CONF_DIR/mrtg.cfg" "$CONF_DIR/mrtg-lighttpd.conf" "$CONF_DIR/snmp-community" "$SNMPD_DROPIN"
-	if pkg_installed snmpd && ! pkg_listed snmpd "$MRTG_PKGS"; then
+	if pkg_installed snmpd && ! pkg_listed snmpd "$OURS_PKGS"; then
 		systemctl try-restart snmpd.service || true
 	fi
 	if [ "$DELETE_DATA" -eq 1 ]; then
@@ -563,10 +726,292 @@ uninstall_mrtg() {
 		userdel "$MRTG_USER" 2>/dev/null || true
 	fi
 	progress 30 "MRTG: removing packages"
-	# shellcheck disable=SC2086
-	apt_remove $MRTG_PKGS
-	MRTG_PORT="" MRTG_PKGS="" MRTG_TARGETS=""
+	MRTG_PORT="" MRTG_TARGETS=""
+	apt_remove mrtg
 	save_state
+}
+
+# ---- Mikhmon
+
+mikhmon_encrypt() {  # Mikhmon's own password scrambling, from its library
+	MK_LIB="$1/lib/routeros_api.class.php" MK_PW="$2" php -r \
+		'error_reporting(0); require getenv("MK_LIB"); echo encrypt(getenv("MK_PW"));'
+}
+
+mikhmon_config() {  # mikhmon_config APPDIR: write include/config.php
+	local dir=$1 admin_pw router_pw
+	admin_pw=$(mikhmon_encrypt "$dir" "$MIKHMON_PASSWORD")
+	{
+		printf '%s\n' '<?php ' \
+			'if(substr($_SERVER["REQUEST_URI"], -10) == "config.php"){header("Location:./");}; '
+		printf "\$data['mikhmon'] = array ('1'=>'mikhmon<|<%s','mikhmon>|>%s');\n" "$MIKHMON_ADMIN" "$admin_pw"
+		if [ -n "$ROUTER_NAME" ]; then
+			local n=$ROUTER_NAME
+			router_pw=$(mikhmon_encrypt "$dir" "$ROUTER_PASSWORD")
+			printf "\$data['%s'] = array ('1'=>'%s!%s','%s@|@%s','%s#|#%s','%s%%%s','%s^%s','%s&Rp','%s*10','%s(1','%s)','%s=10','%s@!@disable');\n" \
+				"$n" "$n" "$ROUTER_ADDR" "$n" "$ROUTER_USER" "$n" "$router_pw" "$n" "$ROUTER_HOTSPOT" \
+				"$n" "$ROUTER_DNSNAME" "$n" "$n" "$n" "$n" "$n" "$n"
+		fi
+	} > "$dir/include/config.php"
+}
+
+install_mikhmon() {
+	progress 2 "Mikhmon: installing PHP and lighttpd"
+	apt_install mikhmon
+
+	progress 40 "Mikhmon: downloading"
+	local sha dir=$MIKHMON_DIR.new
+	sha=$(curl -fsSL "https://api.github.com/repos/$MIKHMON_REPO/commits/master" \
+		| sed -n 's/^  "sha": "\([0-9a-f]*\)".*/\1/p' | head -n1) || true
+	[ -n "$sha" ] || sha=master
+	echo "Mikhmon: $MIKHMON_REPO $sha"
+	rm -rf "$dir"
+	install -d -m 755 "$dir"
+	curl -fsSL "https://github.com/$MIKHMON_REPO/archive/$sha.tar.gz" | tar -xz -C "$dir" --strip-components=1
+	[ -f "$dir/admin.php" ] || { echo "admin.php is missing"; return 1; }
+	rm -f "$dir/docker-compose.yml" "$dir/nginx.conf" "$dir/_config.yml"
+
+	progress 70 "Mikhmon: writing settings"
+	if ! id "$MIKHMON_USER" >/dev/null 2>&1; then
+		useradd --system --home-dir "$MIKHMON_DIR" --no-create-home \
+			--shell /usr/sbin/nologin --comment "Mikhmon (blankon-edge-monitoring)" "$MIKHMON_USER"
+	fi
+	if [ "$MIKHMON_REUSE" -eq 1 ]; then
+		cp "$MIKHMON_SAVED/config.php" "$dir/include/config.php"
+		[ -d "$MIKHMON_SAVED/img" ] && cp -a "$MIKHMON_SAVED/img/." "$dir/img/"
+	else
+		mikhmon_config "$dir"
+	fi
+	# Mikhmon edits its own config.php, logos and voucher templates.
+	chown -R "$MIKHMON_USER:$MIKHMON_USER" "$dir"
+	chmod 640 "$dir/include/config.php"
+	rm -rf "$MIKHMON_DIR"
+	mv "$dir" "$MIKHMON_DIR"
+	rm -rf "$MIKHMON_SAVED"
+
+	progress 85 "Mikhmon: starting the web server"
+	install -d -m 755 "$CONF_DIR"
+	sed "s/@PORT@/$MIKHMON_PORT/g" "$SHARE/mikhmon-lighttpd.conf" > "$CONF_DIR/mikhmon-lighttpd.conf"
+	MIKHMON_VERSION=${sha:0:7}
+	save_state
+	systemctl daemon-reload
+	systemctl enable --now blankon-mikhmon.service
+	wait_http blankon-mikhmon.service "$MIKHMON_PORT" 30
+}
+
+uninstall_mikhmon() {
+	progress 5 "Mikhmon: stopping"
+	systemctl disable --now blankon-mikhmon.service || true
+	progress 15 "Mikhmon: removing files"
+	if [ "$DELETE_DATA" -eq 1 ]; then
+		rm -rf "$(dirname "$MIKHMON_SAVED")"
+	elif [ -f "$MIKHMON_DIR/include/config.php" ]; then
+		install -d -m 700 "$MIKHMON_SAVED"
+		cp "$MIKHMON_DIR/include/config.php" "$MIKHMON_SAVED/"
+		cp -a "$MIKHMON_DIR/img" "$MIKHMON_SAVED/"
+	fi
+	rm -rf "$MIKHMON_DIR" "$MIKHMON_DIR.new" "$CONF_DIR/mikhmon-lighttpd.conf"
+	[ "$DELETE_DATA" -eq 1 ] && { userdel "$MIKHMON_USER" 2>/dev/null || true; }
+	progress 30 "Mikhmon: removing packages"
+	MIKHMON_PORT="" MIKHMON_VERSION=""
+	apt_remove mikhmon
+}
+
+# ---- changing an installed service
+
+# Pi-hole keeps its settings in pihole.toml; read and write them with FTL.
+ftl_get() { pihole-FTL --config "$1" 2>/dev/null; }
+pihole_current() {  # refresh PIHOLE_* from the live configuration
+	local v
+	v=$(ftl_get webserver.port | grep -oE '^[0-9]+' | head -n1)
+	[ -n "$v" ] && PIHOLE_PORT=$v
+	v=$(ftl_get dns.interface)
+	[ -n "$v" ] && PIHOLE_IFACE=$v
+	PIHOLE_DNS=$(ftl_get dns.upstreams | grep -oE '[0-9]+(\.[0-9]+){3}(#[0-9]+)?' | xargs)
+}
+pihole_web_ports() {
+	if [ "$1" = 80 ]; then echo "80o,443os,[::]:80o,[::]:443os"; else echo "${1}o,[::]:${1}o"; fi
+}
+
+change_pihole_port() {
+	progress 10 "Pi-hole: moving the web interface to port $PIHOLE_PORT"
+	# A running FTL restarts itself on a new port setting, which races with
+	# systemd; change it while FTL is stopped (DNS is off for a moment).
+	systemctl stop pihole-FTL.service
+	pihole-FTL --config webserver.port "$(pihole_web_ports "$PIHOLE_PORT")"
+	systemctl start pihole-FTL.service
+	save_state
+	wait_http pihole-FTL.service "$PIHOLE_PORT" 60
+}
+change_pihole_dns() {
+	progress 10 "Pi-hole: setting the upstream DNS servers"
+	# shellcheck disable=SC2086
+	pihole-FTL --config dns.upstreams "$(toml_list $PIHOLE_DNS)"
+}
+change_pihole_iface() {
+	progress 10 "Pi-hole: listening on $PIHOLE_IFACE"
+	pihole-FTL --config dns.interface "$PIHOLE_IFACE"
+	save_state
+}
+change_pihole_password() {
+	progress 10 "Pi-hole: setting the web interface password"
+	pihole setpassword "$PIHOLE_PASSWORD" >/dev/null
+}
+change_kuma_port() {
+	progress 10 "Uptime Kuma: moving to port $KUMA_PORT"
+	printf 'UPTIME_KUMA_PORT=%s\n' "$KUMA_PORT" > "$CONF_DIR/uptime-kuma.env"
+	save_state
+	systemctl restart uptime-kuma.service
+	wait_http uptime-kuma.service "$KUMA_PORT" 180
+}
+change_mrtg_port() {
+	progress 10 "MRTG: moving to port $MRTG_PORT"
+	sed "s/@PORT@/$MRTG_PORT/g" "$SHARE/mrtg-lighttpd.conf" > "$CONF_DIR/mrtg-lighttpd.conf"
+	save_state
+	systemctl restart blankon-mrtg-web.service
+	wait_http blankon-mrtg-web.service "$MRTG_PORT" 30
+}
+change_mrtg_devices() {
+	progress 10 "MRTG: reading the devices"
+	save_state
+	mrtg_build_config
+}
+change_mikhmon_port() {
+	progress 10 "Mikhmon: moving to port $MIKHMON_PORT"
+	sed "s/@PORT@/$MIKHMON_PORT/g" "$SHARE/mikhmon-lighttpd.conf" > "$CONF_DIR/mikhmon-lighttpd.conf"
+	save_state
+	systemctl restart blankon-mikhmon.service
+	wait_http blankon-mikhmon.service "$MIKHMON_PORT" 30
+}
+change_mikhmon_admin() {
+	progress 10 "Mikhmon: setting the admin account"
+	local f=$MIKHMON_DIR/include/config.php pw
+	pw=$(mikhmon_encrypt "$MIKHMON_DIR" "$MIKHMON_PASSWORD")
+	# Both values are plain [A-Za-z0-9._-] / base64, safe in sed and PHP.
+	sed -i "s|^\$data\['mikhmon'\] = array .*|\$data['mikhmon'] = array ('1'=>'mikhmon<\|<$MIKHMON_ADMIN','mikhmon>\|>$pw');|" "$f"
+	grep -q "mikhmon<|<$MIKHMON_ADMIN'" "$f"
+}
+mikhmon_current_admin() {
+	sed -n "s/^\$data\['mikhmon'\] = array ('1'=>'mikhmon<|<\([^']*\)'.*/\1/p" "$MIKHMON_DIR/include/config.php" 2>/dev/null
+}
+
+other_ports() {  # ports used by installed services other than $1
+	local s out=""
+	for s in $(installed_list); do [ "$s" = "$1" ] || out+=" $(svc_port "$s")"; done
+	[ "$1" = pihole ] || out+=" 53"
+	echo "$out"
+}
+
+change_done() { msg "$1" "$2" 10 72; }
+
+screen_change_pihole() {
+	local c new_port old
+	while :; do
+		pihole_current
+		c=$(wt --title "Change Pi-hole" --notags --menu "Current settings of Pi-hole:" 15 74 5 \
+			port "Web interface port      $PIHOLE_PORT" \
+			dns "Upstream DNS            ${PIHOLE_DNS:-?}" \
+			iface "Network interface       $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE"))" \
+			password "Admin password          (change)" \
+			back "Back") || return 0
+		case $c in
+			port)
+				ASK_PORT_OWN=$PIHOLE_PORT old=$PIHOLE_PORT
+				# shellcheck disable=SC2046 # a list of ports
+				ask_port new_port "Pi-hole" "$PIHOLE_PORT" $(other_ports pihole) || continue
+				[ "$new_port" = "$old" ] && continue
+				PIHOLE_PORT=$new_port
+				run_job "Changing Pi-hole" change_pihole_port && change_done "Pi-hole" "The web interface is now at $(svc_url pihole)"
+				;;
+			dns)
+				old=$PIHOLE_DNS
+				ask_pihole_dns || continue
+				[ "$PIHOLE_DNS" = "$old" ] && continue
+				run_job "Changing Pi-hole" change_pihole_dns && change_done "Pi-hole" "Upstream DNS: ${PIHOLE_DNS// /, }"
+				;;
+			iface)
+				old=$PIHOLE_IFACE
+				ask_pihole_iface force || continue
+				[ "$PIHOLE_IFACE" = "$old" ] && continue
+				run_job "Changing Pi-hole" change_pihole_iface && change_done "Pi-hole" "Pi-hole now answers DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE"))."
+				;;
+			password)
+				ask_password PIHOLE_PASSWORD "Pi-hole: admin password" "New password for the Pi-hole web interface." || continue
+				run_job "Changing Pi-hole" change_pihole_password || continue
+				if [ "$PIHOLE_PW_GENERATED" -eq 1 ]; then change_done "Pi-hole" "New password: $PIHOLE_PASSWORD  (write it down)"
+				else change_done "Pi-hole" "The password was changed."; fi
+				;;
+			back) return 0 ;;
+		esac
+	done
+}
+
+screen_change_port() {  # screen_change_port SERVICE VAR
+	local svc=$1 var=$2 new_port name
+	name=$(svc_name "$svc")
+	ASK_PORT_OWN=${!var}
+	# shellcheck disable=SC2046 # a list of ports
+	ask_port new_port "$name" "${!var}" $(other_ports "$svc") || return 0
+	[ "$new_port" = "${!var}" ] && return 0
+	printf -v "$var" '%s' "$new_port"
+	run_job "Changing $name" "change_${svc}_port" && change_done "$name" "$name is now at $(svc_url "$svc")"
+}
+
+screen_change_mrtg() {
+	local c old
+	while :; do
+		c=$(wt --title "Change MRTG" --notags --menu "Current settings of MRTG:" 13 74 3 \
+			port "Web port                $MRTG_PORT" \
+			devices "Other devices           ${MRTG_TARGETS:-none}" \
+			back "Back") || return 0
+		case $c in
+			port) screen_change_port mrtg MRTG_PORT ;;
+			devices)
+				old=$MRTG_TARGETS
+				ask_mrtg_targets || continue
+				[ "$MRTG_TARGETS" = "$old" ] && continue
+				run_job "Changing MRTG" change_mrtg_devices && change_done "MRTG" "MRTG now graphs this machine${MRTG_TARGETS:+ and $MRTG_TARGETS}."
+				;;
+			back) return 0 ;;
+		esac
+	done
+}
+
+screen_change_mikhmon() {
+	local c
+	while :; do
+		MIKHMON_ADMIN=$(mikhmon_current_admin)
+		c=$(wt --title "Change Mikhmon" --notags --menu \
+"Current settings of Mikhmon. Routers are added and edited in Mikhmon's own web interface." 14 74 3 \
+			port "Web port                $MIKHMON_PORT" \
+			admin "Admin account           ${MIKHMON_ADMIN:-?} (change name or password)" \
+			back "Back") || return 0
+		case $c in
+			port) screen_change_port mikhmon MIKHMON_PORT ;;
+			admin)
+				ask_text MIKHMON_ADMIN "Mikhmon: admin account" "User name for logging in to Mikhmon:" \
+					"${MIKHMON_ADMIN:-mikhmon}" '^[A-Za-z0-9._-]{1,32}$' "Use 1-32 letters, digits, dots, dashes or underscores." || continue
+				ask_password MIKHMON_PASSWORD "Mikhmon: admin password" "Password for the Mikhmon user $MIKHMON_ADMIN." || continue
+				run_job "Changing Mikhmon" change_mikhmon_admin || continue
+				if [ "$MIKHMON_PW_GENERATED" -eq 1 ]; then change_done "Mikhmon" "Login: $MIKHMON_ADMIN / $MIKHMON_PASSWORD  (write it down)"
+				else change_done "Mikhmon" "Login: $MIKHMON_ADMIN / the password you chose"; fi
+				;;
+			back) return 0 ;;
+		esac
+	done
+}
+
+screen_change() {
+	local items=() s c
+	for s in $(installed_list); do items+=("$s" "$(svc_desc "$s")"); done
+	c=$(wt --title "Change settings" --notags --menu \
+"Which service? Its current settings are read from the system; nothing is reinstalled." 13 70 4 "${items[@]}") || return 0
+	case $c in
+		pihole) screen_change_pihole ;;
+		kuma) screen_change_port kuma KUMA_PORT ;;
+		mikhmon) screen_change_mikhmon ;;
+		mrtg) screen_change_mrtg ;;
+	esac
 }
 
 # ---------------------------------------------------------------- screens
@@ -590,6 +1035,7 @@ screen_status() { msg "Status" "$(status_text)\n\nLog: $LOG" 14 76; }
 
 screen_install() {
 	local missing items=() s chosen taken=""
+	ASK_PORT_OWN=""
 	missing=$(missing_list)
 	[ -n "$missing" ] || { msg "Install" "All services are installed."; return 0; }
 	for s in $missing; do items+=("$s" "$(svc_desc "$s")" ON); done
@@ -607,6 +1053,7 @@ They run directly under systemd, no containers." 14 70 3 "${items[@]}") || retur
 			pihole) ask_pihole "$taken" || return 0; taken+=" $PIHOLE_PORT 53" ;;
 			kuma) ask_kuma "$taken" || return 0; taken+=" $KUMA_PORT" ;;
 			mrtg) ask_mrtg "$taken" || return 0; taken+=" $MRTG_PORT" ;;
+			mikhmon) ask_mikhmon "$taken" || return 0; taken+=" $MIKHMON_PORT" ;;
 		esac
 	done
 
@@ -616,12 +1063,19 @@ They run directly under systemd, no containers." 14 70 3 "${items[@]}") || retur
 			pihole) text+="\n  Pi-hole       DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE")), web port $PIHOLE_PORT\n                upstream DNS ${PIHOLE_DNS// /, }" ;;
 			kuma) text+="\n  Uptime Kuma   latest release, port $KUMA_PORT" ;;
 			mrtg) text+="\n  MRTG          this machine${MRTG_TARGETS:+ + $MRTG_TARGETS}, port $MRTG_PORT" ;;
+			mikhmon)
+				text+="\n  Mikhmon       port $MIKHMON_PORT, "
+				if [ "$MIKHMON_REUSE" -eq 1 ]; then text+="earlier settings"
+				elif [ -n "$ROUTER_NAME" ]; then text+="admin $MIKHMON_ADMIN, router $ROUTER_NAME ($ROUTER_ADDR)"
+				else text+="admin $MIKHMON_ADMIN, no router yet"; fi
+				;;
 		esac
 	done
-	text+="\n\nThis downloads from the BlankOn archive"
-	pkg_listed pihole "$chosen" && text+=", Pi-hole's site"
-	pkg_listed kuma "$chosen" && text+=", GitHub and npm"
-	text+=".\n\nInstall now?"
+	local src=("the BlankOn archive")
+	pkg_listed pihole "$chosen" && src+=("Pi-hole's site")
+	pkg_listed kuma "$chosen" || pkg_listed mikhmon "$chosen" && src+=("GitHub")
+	pkg_listed kuma "$chosen" && src+=("npm")
+	text+="\n\nThis downloads from $(join_and "${src[@]}").\n\nInstall now?"
 	wt --title "Ready to install" --yesno "$text" 16 78 || return 0
 
 	local steps=()
@@ -638,6 +1092,10 @@ They run directly under systemd, no containers." 14 70 3 "${items[@]}") || retur
 	fi
 	pkg_listed kuma "$chosen" && text+="\n\nUptime Kuma asks you to create its admin account on first visit."
 	pkg_listed mrtg "$chosen" && text+="\n\nMRTG draws its first graph points after 10 minutes."
+	if pkg_listed mikhmon "$chosen" && [ "$MIKHMON_REUSE" -eq 0 ]; then
+		text+="\n\nMikhmon login: $MIKHMON_ADMIN / "
+		[ "$MIKHMON_PW_GENERATED" -eq 1 ] && text+="$MIKHMON_PASSWORD  (write it down)" || text+="the password you chose"
+	fi
 	msg "Installation complete" "$text" 22 76
 }
 
@@ -663,7 +1121,7 @@ screen_enable() {
 		wt --title "Disable Pi-hole?" --yesno \
 "Devices that use this machine as their DNS server lose name resolution while Pi-hole is off.\n\nDisable it anyway?" 11 70 || return 0
 	fi
-	local c u
+	local c
 	for c in $changes; do
 		s=${c#?}
 		# shellcheck disable=SC2046
@@ -691,6 +1149,7 @@ screen_uninstall() {
 	local data_q=""
 	pkg_listed kuma "$chosen" && data_q+="\n  Uptime Kuma: monitors, history and accounts"
 	pkg_listed mrtg "$chosen" && data_q+="\n  MRTG: the collected graphs"
+	pkg_listed mikhmon "$chosen" && data_q+="\n  Mikhmon: admin account, routers and logos"
 	if [ -n "$data_q" ]; then
 		if wt --title "Delete data?" --defaultno --yesno \
 "Also delete the data?$data_q\n\nChoose No to keep it for a later reinstall." 13 70; then
@@ -711,6 +1170,9 @@ main_menu() {
 	local items choice
 	while :; do
 		load_state
+		# Pi-hole may have been changed in its web interface, or installed
+		# before this tool: take its settings from the system.
+		if is_installed pihole; then pihole_current; pihole_root_redirect || true; fi
 		if [ -z "$(installed_list)" ]; then
 			screen_install
 			[ -n "$(installed_list)" ] || return 0
@@ -718,12 +1180,13 @@ main_menu() {
 		fi
 		items=(status "Show status and addresses")
 		[ -n "$(missing_list)" ] && items+=(install "Install more services")
-		items+=(enable "Enable or disable services" uninstall "Uninstall services" quit "Quit")
+		items+=(change "Change settings" enable "Enable or disable services" uninstall "Uninstall services" quit "Quit")
 		choice=$(wt --title "Monitoring services" --notags --menu \
-"$(status_text)" 16 78 5 "${items[@]}") || return 0
+"$(status_text)" 19 78 6 "${items[@]}") || return 0
 		case $choice in
 			status) screen_status ;;
 			install) screen_install ;;
+			change) screen_change ;;
 			enable) screen_enable ;;
 			uninstall) screen_uninstall ;;
 			quit) return 0 ;;
