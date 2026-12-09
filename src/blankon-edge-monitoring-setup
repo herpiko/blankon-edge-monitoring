@@ -154,7 +154,7 @@ ask_port() {  # ask_port VAR "Service" DEFAULT TAKEN...
 }
 
 ask_pihole() {
-	local taken=$1 items=() i ip choice def
+	local taken=$1 items=() i ip def
 	# Interface: the one with the default route, or ask when there are several.
 	for i in $(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//'); do
 		[ "$i" = lo ] && continue
@@ -176,30 +176,22 @@ ask_pihole() {
 Devices will use this address as their DNS server, so it must not change. Reserve it in your router's DHCP settings (or give this machine a static address) before pointing devices at Pi-hole." 14 72
 	fi
 
-	choice=$(wt --title "Pi-hole: upstream DNS" --notags --menu \
-"Where Pi-hole sends the queries it does not block:" 15 64 5 \
-		cloudflare "Cloudflare (1.1.1.1, 1.0.0.1)" \
-		google "Google (8.8.8.8, 8.8.4.4)" \
-		quad9 "Quad9, filtered (9.9.9.9, 149.112.112.112)" \
-		custom "Other servers...") || return 1
-	case $choice in
-		cloudflare) PIHOLE_DNS="1.1.1.1 1.0.0.1" ;;
-		google) PIHOLE_DNS="8.8.8.8 8.8.4.4" ;;
-		quad9) PIHOLE_DNS="9.9.9.9 149.112.112.112" ;;
-		custom)
-			local d ok
-			PIHOLE_DNS=""
-			while :; do
-				PIHOLE_DNS=$(wt --title "Pi-hole: upstream DNS" --inputbox \
-"One or two IPv4 addresses, separated by a space:" 9 64 "$PIHOLE_DNS") || return 1
-				ok=1
-				[ -n "$PIHOLE_DNS" ] || ok=0
-				for d in $PIHOLE_DNS; do valid_ipv4 "$d" || ok=0; done
-				[ "$ok" -eq 1 ] && break
-				msg "Invalid address" "\"$PIHOLE_DNS\" is not a list of IPv4 addresses."
-			done
-			;;
-	esac
+	# Default Cloudflare; any IPv4 servers may be typed instead.
+	local d ok
+	PIHOLE_DNS=${PIHOLE_DNS:-1.1.1.1}
+	while :; do
+		PIHOLE_DNS=$(wt --title "Pi-hole: upstream DNS" --inputbox \
+"Pi-hole blocks ads itself and asks this DNS server for every other name.
+
+The default is Cloudflare. Other choices: 8.8.8.8 (Google), 9.9.9.9 (Quad9, also blocks malware) or your router's address. Several servers: separate them with spaces.
+
+You can change this later in Pi-hole's web interface (Settings > DNS)." 16 72 "$PIHOLE_DNS") || return 1
+		ok=1
+		[ -n "$PIHOLE_DNS" ] || ok=0
+		for d in $PIHOLE_DNS; do valid_ipv4 "$d" || ok=0; done
+		[ "$ok" -eq 1 ] && break
+		msg "Invalid address" "\"$PIHOLE_DNS\" is not a list of IPv4 addresses, e.g. 1.1.1.1 or 1.1.1.1 1.0.0.1"
+	done
 
 	ask_port PIHOLE_PORT "Pi-hole" "$(free_port 80 8081 8090)" $taken || return 1
 
