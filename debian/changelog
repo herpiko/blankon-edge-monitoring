@@ -1,3 +1,14 @@
+blankon-edge-monitoring (0.5.2) sinambung; urgency=medium
+
+  * Pi-hole and port 53: free the port automatically at install. Setup's
+    own Unbound moves behind Pi-hole (127.0.0.1#5335, Pi-hole's upstream);
+    any other service there is stopped and disabled. Only Docker and
+    systemd-resolved are left alone (setup explains instead).
+  * systemd-resolved's stub listed as 127.0.0.53%lo:53 counted as
+    "something answers DNS on port 53"; it no longer does.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 23:30:00 +0700
+
 blankon-edge-monitoring (0.5.1) sinambung; urgency=medium
 
   * Any password is accepted again. A password Uptime Kuma's own setup

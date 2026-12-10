@@ -80,6 +80,7 @@ PIHOLE_DNS="" PIHOLE_PASSWORD="" PIHOLE_PW_GENERATED=0 DELETE_DATA=0
 MIKHMON_ADMIN="" MIKHMON_PASSWORD="" MIKHMON_PW_GENERATED=0 MIKHMON_REUSE=0
 ROUTER_NAME="" ROUTER_ADDR="" ROUTER_USER="" ROUTER_PASSWORD="" ROUTER_HOTSPOT="" ROUTER_DNSNAME=""
 CF_TOKEN="" CHOSEN=""
+DNS_PORT_UNITS="" DNS_PORT_MOVE_UNBOUND=0  # what free_dns_port does for Pi-hole
 # The web interfaces' accounts: one shared account (ACCOUNT_SHARED=1, asked
 # once in ask_account) or one per service.
 ACCOUNT_SHARED=0 ADMIN_USER="" ADMIN_PASSWORD="" ADMIN_PW_GENERATED=0
@@ -296,8 +297,19 @@ local_net() {  # the network of the default interface, e.g. 192.168.18.0/24
 	n=$(( n & mask ))
 	echo "$((n >> 24 & 255)).$((n >> 16 & 255)).$((n >> 8 & 255)).$((n & 255))/$len"
 }
+# The services answering DNS on port 53, systemd-resolved's local stub
+# aside: their unit names, or "pid N (NAME)" for a process outside one.
+dns_port_users() {
+	local pid unit
+	for pid in $(ss -Hlunp 'sport = :53' 2>/dev/null | STUB_RE=$STUB_RE awk '$4 !~ ENVIRON["STUB_RE"]' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+		unit=$(sed -n 's|^0::.*/\([^/]*\.service\)$|\1|p' "/proc/$pid/cgroup" 2>/dev/null)
+		echo "${unit:-pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null))}"
+	done | sort -u
+}
 # Something other than systemd-resolved's local stub answers on port 53.
-dns_port_busy() { grep -vqE '^127\.0\.0\.5[34]:' < <(ss -Hlun 'sport = :53' 2>/dev/null | awk '{print $4}'); }
+# ss shows the stub as 127.0.0.53%lo:53 when it is bound to lo.
+STUB_RE='^127\.0\.0\.5[34](%[^:]*)?:'
+dns_port_busy() { grep -vqE "$STUB_RE" < <(ss -Hlun 'sport = :53' 2>/dev/null | awk '{print $4}'); }
 human_users() { getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ {print $1}'; }
 
 ip2n() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (a << 24) | (b << 16) | (c << 8) | d )); }
@@ -515,6 +527,38 @@ The file is $f." 9 76
 	esac
 }
 
+# Pi-hole needs port 53. Setup's own Unbound moves behind Pi-hole
+# (127.0.0.1#5335); any other service there is stopped and disabled by
+# free_dns_port, at install. Only Docker and systemd-resolved stay: setup
+# cannot stop them without breaking other things.
+plan_dns_port() {
+	local users u stop=() keep=()
+	DNS_PORT_UNITS="" DNS_PORT_MOVE_UNBOUND=0
+	dns_port_busy || return 0
+	users=$(dns_port_users)
+	while read -r u; do
+		[ -n "$u" ] || continue
+		case $u in
+			unbound.service) if is_installed unbound; then DNS_PORT_MOVE_UNBOUND=1; else stop+=("$u"); fi ;;
+			docker.service|containerd.service|systemd-resolved.service|"pid "*) keep+=("$u") ;;
+			*.service) stop+=("$u") ;;
+		esac
+	done <<<"$users"
+	if [ ${#keep[@]} -gt 0 ]; then
+		msg "Port 53 in use" "Pi-hole needs port 53 (DNS), but $(join_and "${keep[@]}") answers there and setup cannot stop it without breaking other things:
+
+$(ss -Hlunp 'sport = :53' | awk '{print $4, $6}' | grep -vE "$STUB_RE" | cut -c1-66 | head -3)
+
+Free the port, then install Pi-hole." 15 72
+		DNS_PORT_MOVE_UNBOUND=0
+		return 1
+	fi
+	DNS_PORT_UNITS=${stop[*]}
+	# Pi-hole's upstream DNS is then prefilled with Unbound.
+	[ "$DNS_PORT_MOVE_UNBOUND" -eq 1 ] && UNBOUND_MODE=pihole
+	return 0
+}
+
 account_services() {  # the chosen services that have a login, in order
 	local s login_names=()
 	for s in $ACCOUNT_SERVICES; do pkg_listed "$s" "$CHOSEN" && login_names+=("$(svc_name "$s")"); done
@@ -572,14 +616,7 @@ You can change this later here or in Pi-hole's web interface (Settings > DNS)." 
 }
 
 ask_pihole() {
-	if dns_port_busy; then
-		msg "Port 53 in use" "Something already answers DNS on port 53:
-
-$(ss -Hlunp 'sport = :53' | awk '{print $4, $6}' | grep -vE '^127\.0\.0\.5[34]:' | cut -c1-66 | head -3)
-
-Pi-hole needs this port. If it is Unbound, switch it to \"only for Pi-hole\" under Change settings first." 15 72
-		return 1
-	fi
+	plan_dns_port || return 1
 	ask_pihole_iface || return 1
 	ask_pihole_dns || return 1
 	ask_port PIHOLE_PORT "Pi-hole" "$(free_port 80 8081 8090)" $1 || return 1
@@ -1785,6 +1822,23 @@ mikhmon_current_admin() {
 	sed -n "s/^\$data\['mikhmon'\] = array ('1'=>'mikhmon<|<\([^']*\)'.*/\1/p" "$MIKHMON_DIR/include/config.php" 2>/dev/null
 }
 
+free_dns_port() {  # the install step of plan_dns_port
+	local i
+	if [ "$DNS_PORT_MOVE_UNBOUND" -eq 1 ]; then
+		progress 10 "Unbound: moving to $UNBOUND_FOR_PIHOLE for Pi-hole"
+		UNBOUND_MODE=pihole
+		change_unbound_conf
+	fi
+	if [ -n "$DNS_PORT_UNITS" ]; then
+		progress 50 "Port 53: stopping $DNS_PORT_UNITS"
+		# shellcheck disable=SC2086
+		systemctl disable --now $DNS_PORT_UNITS
+	fi
+	for i in $(seq 15); do dns_port_busy || return 0; sleep 1; done
+	echo "Port 53 is still in use:"; ss -Hlunp 'sport = :53'
+	return 1
+}
+
 change_unbound_conf() {
 	progress 10 "Unbound: writing settings"
 	unbound_write_conf
@@ -2169,7 +2223,11 @@ screen_install() {
 	local text="These services will be installed:\n"
 	for s in $chosen; do
 		case $s in
-			pihole) text+="\n  Pi-hole       DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE")), web port $PIHOLE_PORT\n                upstream DNS ${PIHOLE_DNS// /, }" ;;
+			pihole)
+				text+="\n  Pi-hole       DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE")), web port $PIHOLE_PORT\n                upstream DNS ${PIHOLE_DNS// /, }"
+				[ "$DNS_PORT_MOVE_UNBOUND" -eq 1 ] && text+="\n                port 53: Unbound moves to $UNBOUND_FOR_PIHOLE"
+				[ -n "$DNS_PORT_UNITS" ] && text+="\n                port 53: stops and disables ${DNS_PORT_UNITS// /, }"
+				;;
 			unbound)
 				if [ "$UNBOUND_MODE" = lan ]; then text+="\n  Unbound       DNS server on $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")), port 53"
 				else text+="\n  Unbound       for Pi-hole, on $UNBOUND_FOR_PIHOLE"; fi
@@ -2206,6 +2264,7 @@ screen_install() {
 
 	# Unbound first: Pi-hole may use it from the start.
 	local steps=()
+	pkg_listed pihole "$chosen" && { [ "$DNS_PORT_MOVE_UNBOUND" -eq 1 ] || [ -n "$DNS_PORT_UNITS" ]; } && steps+=(free_dns_port)
 	pkg_listed unbound "$chosen" && steps+=(install_unbound)
 	for s in $chosen; do [ "$s" = unbound ] || steps+=("install_$s"); done
 	run_job "Installing" "${steps[@]}"
