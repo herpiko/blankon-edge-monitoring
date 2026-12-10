@@ -1,26 +1,38 @@
 # blankon-edge-monitoring
 
-A Debian package for BlankOn Edge that provides `blankon-edge-monitoring-setup`. This is a whiptail TUI that installs and manages four monitoring services directly under systemd, with no containers:
+A Debian package for BlankOn Edge that provides `blankon-edge-monitoring-setup`. This is a whiptail TUI that installs and manages these services directly under systemd:
 
 | Service | What it is | How it is installed | Unit(s) | Default port |
 |---|---|---|---|---|
 | Pi-hole | DNS ad blocker | Official installer, unattended, from a pre-seeded `/etc/pihole/pihole.toml` | `pihole-FTL.service` (Pi-hole's own) | 53 for DNS, 80 for the web UI (8081 if 80 is taken) |
+| Unbound | Private recursive DNS resolver | `unbound` and `dns-root-data` from the archive; settings in `/etc/unbound/unbound.conf.d/blankon-edge-monitoring.conf` | `unbound.service` | 5335 on 127.0.0.1 behind Pi-hole, or 53 as the network's DNS server |
 | Uptime Kuma | Uptime monitor | Release tarball from GitHub into `/opt/uptime-kuma`, then `npm ci`; Node.js comes from the archive | `uptime-kuma.service` (DynamicUser, data in `/var/lib/uptime-kuma`) | 3001 |
+| ntopng | Network traffic analysis (Community edition) | ntop's apt repository for Debian 13 (BlankOn 12 has the same libraries) | `ntopng.service` (ntop's own), plus `redis-server.service` | 3000 |
 | Mikhmon | MikroTik hotspot monitor (users, vouchers, traffic) | [laksa19/mikhmonv3](https://github.com/laksa19/mikhmonv3) from GitHub into `/opt/mikhmon`, run by its own lighttpd + `php-cgi` | `blankon-mikhmon.service` (user `blankon-mikhmon`) | 8085 |
+| fail2ban | Bans addresses that guess SSH passwords | `fail2ban` and `nftables` from the archive; settings in `/etc/fail2ban/jail.d/blankon-edge-monitoring.local` | `fail2ban.service` | none |
+| cloudflared | Cloudflare Tunnel: reach this machine's services from the internet without opening ports | Cloudflare's apt repository; the tunnel token goes in `/etc/blankon-edge-monitoring/cloudflared.env` (root only) | `blankon-cloudflared.service` (DynamicUser) | none (outbound only) |
+| Docker | Containers | `docker.io`, `docker-cli` and `docker-compose` from the archive | `docker.service`, `docker.socket` | none |
 | MRTG | Traffic, load and memory graphs | `mrtg`, `snmpd` and `lighttpd` from the archive | `blankon-mrtg.timer` (every 5 minutes), `blankon-mrtg-web.service` (its own lighttpd instance) | 8080 |
+
+Nothing is bundled in the image: each service is downloaded when it is installed. The ntop and Cloudflare repositories stay configured while their service is installed, so `apt upgrade` updates ntopng and cloudflared; uninstalling the service removes the repository again.
 
 ## Use
 
 ```sh
-sudo apt install ./build/blankon-edge-monitoring_0.2.0_all.deb
+sudo apt install ./build/blankon-edge-monitoring_0.3.0_all.deb
 sudo blankon-edge-monitoring-setup
 blankon-edge-monitoring-setup --status   # plain-text status, no root needed
 ```
 
-**First run.** Pick the services to install (all checked by default), then answer the questions:
-- **Pi-hole:** the interface (if there are several), the upstream DNS, the web port and the admin password. Leave the password empty to get a random one. If the address came from DHCP, the tool warns you to reserve it.
+**First run.** Pick the services to install (Pi-hole, Uptime Kuma, Mikhmon and MRTG are checked at first), then answer the questions:
+- **Pi-hole:** the interface (if there are several), the upstream DNS, the web port and the admin password. Leave the password empty to get a random one. If the address came from DHCP, the tool warns you to reserve it. The upstream DNS is prefilled with 1.1.1.1, or with Unbound (`127.0.0.1#5335`) when Unbound is installed or chosen too.
+- **Unbound:** with Pi-hole (installed or chosen), nothing: it listens on `127.0.0.1#5335` and Pi-hole uses it. It is installed before Pi-hole. Without Pi-hole, either the same, for a Pi-hole installed later, or as the network's DNS server on port 53 of a chosen interface (queries allowed from private networks).
 - **Uptime Kuma:** its port.
+- **ntopng:** its port and the interfaces to watch. Log in as admin / admin; ntopng asks for a new password at once.
 - **Mikhmon:** its port and its admin account (empty password = random one). Optionally a MikroTik router: name, address (`IP` or `IP:PORT`, API port 8728 by default), RouterOS user and password, hotspot name and hotspot DNS name. Setup tests whether the router's API port answers and warns if not. More routers can be added in Mikhmon's web interface.
+- **fail2ban:** how many failed SSH logins in 10 minutes earn a ban, how long a ban lasts, and the addresses never banned (add the network you administer from).
+- **cloudflared:** the tunnel token. Create the tunnel in the Cloudflare dashboard (Zero Trust > Networks > Tunnels), then paste its install command or just the token. Public hostnames are set in the dashboard. Install waits until Cloudflare registers a connection.
+- **Docker:** the users who may run `docker` without sudo (they join the `docker` group).
 - **MRTG:** its port, plus any routers or switches to graph, written as `community@address`.
 
 An overview follows. The installation then runs behind a progress bar, and the addresses are shown at the end.
@@ -29,11 +41,16 @@ An overview follows. The installation then runs behind a progress bar, and the a
 - **Install more services:** shown only while some are missing. Installed services are never reinstalled.
 - **Change settings:** reads the current settings from the system and changes them in place:
   - Pi-hole: web port, upstream DNS, network interface, admin password (through `pihole-FTL --config` and `pihole setpassword`, so changes made in Pi-hole's own web interface are seen too)
+  - Unbound: where it answers (only while Pi-hole is not installed), and whether Pi-hole uses it
   - Uptime Kuma: port
+  - ntopng: port, watched interfaces
   - Mikhmon: port, admin account
+  - fail2ban: attempts, ban time, never-banned addresses; unban a banned address
+  - cloudflared: the tunnel token
+  - Docker: the users in the `docker` group
   - MRTG: port, other devices to graph
 - **Enable or disable services:** a checklist of what runs now and at boot. Disabling keeps all settings and data.
-- **Uninstall services:** some or all of them. Uptime Kuma, Mikhmon and MRTG ask whether to delete their data too. Kept Mikhmon settings (admin, routers, logos) are offered again on reinstall. Pi-hole's own uninstaller always removes everything.
+- **Uninstall services:** some or all of them. Uptime Kuma, ntopng, Mikhmon, Docker and MRTG ask whether to delete their data too. Removing Unbound while Pi-hole uses it switches Pi-hole to 1.1.1.1. fail2ban, Unbound and Docker that were installed before this tool are left in place. Kept Mikhmon settings (admin, routers, logos) are offered again on reinstall. Pi-hole's own uninstaller always removes everything.
 
 Pi-hole v6 serves its interface only under `/admin/`. Setup puts a redirect at `/` (and turns on `webserver.serve_all`), so `http://IP/` opens the admin page.
 

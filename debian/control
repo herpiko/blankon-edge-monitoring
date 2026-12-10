@@ -17,14 +17,21 @@ Depends: ${misc:Depends},
          systemd,
          tar,
          whiptail
-Description: monitoring services for BlankOn Edge, set up from a TUI
+Description: monitoring and network services for BlankOn Edge, set up from a TUI
  Provides blankon-edge-monitoring-setup, a text interface that installs
- and manages three services directly under systemd, without containers:
+ and manages these services directly under systemd:
  .
   * Pi-hole: network-wide DNS ad blocker with a web interface
+  * Unbound: private recursive DNS resolver, alone or behind Pi-hole
   * Uptime Kuma: uptime monitor for hosts and web services
+  * ntopng: network traffic analysis (Community edition)
+  * Mikhmon: MikroTik hotspot monitor
+  * fail2ban: bans addresses that guess SSH passwords
+  * cloudflared: Cloudflare Tunnel for remote access
+  * Docker: Docker Engine, CLI and Compose
   * MRTG: traffic, load and memory graphs from SNMP
  .
- Running the tool again lets you install more services, enable or
- disable them, or uninstall some or all of them. The services themselves
- are downloaded or installed from the archive when you choose them.
+ Running the tool again lets you install more services, change their
+ settings, enable or disable them, or uninstall some or all of them. The
+ services are downloaded when you choose them: from the archive, or from
+ the project itself where the archive does not have them.

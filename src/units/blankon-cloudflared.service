@@ -1,0 +1,29 @@
+# Installed by blankon-edge-monitoring; enabled by blankon-edge-monitoring-setup.
+[Unit]
+Description=Cloudflare Tunnel (cloudflared)
+Documentation=https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/blankon-edge-monitoring/cloudflared.env
+
+[Service]
+Type=simple
+DynamicUser=yes
+# TUNNEL_TOKEN=..., readable by root only; systemd reads it before dropping privileges.
+EnvironmentFile=/etc/blankon-edge-monitoring/cloudflared.env
+Environment=HOME=/run/blankon-cloudflared
+RuntimeDirectory=blankon-cloudflared
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

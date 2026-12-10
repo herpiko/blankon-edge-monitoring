@@ -1,3 +1,21 @@
+blankon-edge-monitoring (0.3.0) sinambung; urgency=medium
+
+  * New services:
+    - Unbound: a private recursive DNS resolver, either behind Pi-hole on
+      127.0.0.1#5335 (Pi-hole is pointed at it) or as the network's DNS
+      server on port 53.
+    - ntopng Community: network traffic analysis, from ntop's repository.
+    - fail2ban: bans addresses guessing SSH passwords (attempts, ban time
+      and never-banned networks asked; unbanning from Change settings).
+    - cloudflared: a Cloudflare Tunnel from its token, from Cloudflare's
+      repository, run by blankon-cloudflared.service.
+    - Docker Engine, CLI and Compose from the archive, with the users who
+      may use docker.
+  * Each new service has its own Change settings screen.
+  * Dialog heights follow the number of services and the terminal size.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 15:00:00 +0700
+
 blankon-edge-monitoring (0.2.0) sinambung; urgency=medium
 
   * New service: Mikhmon (MikroTik hotspot monitor), with its admin account

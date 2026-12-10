@@ -1,7 +1,9 @@
 #!/bin/bash
-# blankon-edge-monitoring-setup: install and manage Pi-hole, Uptime Kuma, MRTG
-# and Mikhmon as plain systemd services (no containers), from a whiptail
-# interface.
+# blankon-edge-monitoring-setup: install and manage Pi-hole, Unbound, Uptime
+# Kuma, ntopng, Mikhmon, fail2ban, cloudflared, Docker and MRTG as plain
+# systemd services, from a whiptail interface. Everything is downloaded at
+# install time: from the BlankOn archive where it is there, otherwise from
+# the project itself.
 #
 # First run: choose services, answer a few questions, install.
 # Later runs: show status, install the rest, enable/disable, or uninstall.
@@ -9,7 +11,7 @@
 # shellcheck disable=SC2034
 set -u -o pipefail
 
-BACKTITLE="BlankOn Edge Monitoring"
+BACKTITLE="BlankOn Edge services"
 CONF_DIR=/etc/blankon-edge-monitoring
 STATE_DIR=/var/lib/blankon-edge-monitoring
 STATE=$STATE_DIR/state
@@ -32,19 +34,42 @@ MIKHMON_REPO=laksa19/mikhmonv3
 MIKHMON_USER=blankon-mikhmon
 MIKHMON_SAVED=/var/lib/blankon-mikhmon/saved
 
-SERVICES="pihole kuma mikhmon mrtg"
+UNBOUND_CONF=/etc/unbound/unbound.conf.d/blankon-edge-monitoring.conf
+UNBOUND_FOR_PIHOLE="127.0.0.1#5335"
+
+# ntop publishes no BlankOn packages; BlankOn 12 has Debian 13's libraries.
+NTOP_REPO=https://packages.ntop.org/apt-stable
+NTOP_DIST=trixie
+NTOP_LIST=/etc/apt/sources.list.d/blankon-edge-ntop.list
+NTOP_KEYRING=/usr/share/keyrings/blankon-edge-ntop.gpg
+NTOPNG_CONF=/etc/ntopng/ntopng.conf
+
+FAIL2BAN_CONF=/etc/fail2ban/jail.d/blankon-edge-monitoring.local
+
+CF_REPO=https://pkg.cloudflare.com
+CF_LIST=/etc/apt/sources.list.d/blankon-edge-cloudflared.list
+CF_KEYRING=/usr/share/keyrings/blankon-edge-cloudflare.gpg
+CLOUDFLARED_ENV=$CONF_DIR/cloudflared.env
+
+DOCKER_MARK=$STATE_DIR/docker.managed
+
+# The order of the lists and menus; MRTG stays last.
+SERVICES="pihole unbound kuma ntopng mikhmon fail2ban cloudflared docker mrtg"
 
 # Saved between runs in $STATE. OURS_PKGS: archive packages this tool
 # installed (only those are ever removed again).
-STATE_VARS="PIHOLE_PORT PIHOLE_IFACE KUMA_PORT KUMA_VERSION MRTG_PORT MRTG_TARGETS MIKHMON_PORT MIKHMON_VERSION OURS_PKGS"
+STATE_VARS="PIHOLE_PORT PIHOLE_IFACE KUMA_PORT KUMA_VERSION MRTG_PORT MRTG_TARGETS MIKHMON_PORT MIKHMON_VERSION UNBOUND_MODE UNBOUND_IFACE NTOPNG_PORT NTOPNG_IFACES F2B_MAXRETRY F2B_BANTIME F2B_IGNORE DOCKER_USERS OURS_PKGS"
 PIHOLE_PORT="" PIHOLE_IFACE="" KUMA_PORT="" KUMA_VERSION=""
 MRTG_PORT="" MRTG_TARGETS="" MIKHMON_PORT="" MIKHMON_VERSION="" OURS_PKGS=""
+UNBOUND_MODE="" UNBOUND_IFACE="" NTOPNG_PORT="" NTOPNG_IFACES=""
+F2B_MAXRETRY="" F2B_BANTIME="" F2B_IGNORE="" DOCKER_USERS=""
 KUMA_PKGS="" MRTG_PKGS=""  # 0.1.0 state files kept these per service
 
 # Answers for the current run only.
 PIHOLE_DNS="" PIHOLE_PASSWORD="" PIHOLE_PW_GENERATED=0 DELETE_DATA=0
 MIKHMON_ADMIN="" MIKHMON_PASSWORD="" MIKHMON_PW_GENERATED=0 MIKHMON_REUSE=0
 ROUTER_NAME="" ROUTER_ADDR="" ROUTER_USER="" ROUTER_PASSWORD="" ROUTER_HOTSPOT="" ROUTER_DNSNAME=""
+CF_TOKEN="" CHOSEN=""
 
 # ---------------------------------------------------------------- helpers
 
@@ -59,7 +84,13 @@ EOF
 
 # whiptail prints the answer on stderr; swap so $(wt ...) captures it.
 wt() { whiptail --backtitle "$BACKTITLE" "$@" 3>&1 1>&2 2>&3; }
-msg() { wt --title "$1" --msgbox "$2" "${3:-12}" "${4:-72}" || true; }
+msg() { wt --title "$1" --msgbox "$2" "$(box_h "${3:-12}")" "${4:-72}" || true; }
+box_h() {  # box_h HEIGHT: no taller than the terminal
+	local max
+	max=$(( $(tput lines 2>/dev/null || echo 24) - 1 ))
+	[ "$1" -gt "$max" ] && echo "$max" || echo "$1"
+}
+text_h() { printf '%b\n' "$1" | wc -l; }  # lines of a message, \n escapes included
 
 load_state() {
 	[ -r "$STATE" ] && . "$STATE"
@@ -78,41 +109,65 @@ save_state() {
 }
 
 svc_name() {
-	case $1 in pihole) echo "Pi-hole" ;; kuma) echo "Uptime Kuma" ;; mrtg) echo "MRTG" ;; mikhmon) echo "Mikhmon" ;; esac
+	case $1 in
+		pihole) echo "Pi-hole" ;; unbound) echo "Unbound" ;; kuma) echo "Uptime Kuma" ;;
+		ntopng) echo "ntopng" ;; mikhmon) echo "Mikhmon" ;; fail2ban) echo "fail2ban" ;;
+		cloudflared) echo "cloudflared" ;; docker) echo "Docker" ;; mrtg) echo "MRTG" ;;
+	esac
 }
 svc_desc() {
 	case $1 in
 		pihole) echo "Pi-hole (DNS ad blocker)" ;;
+		unbound) echo "Unbound (private recursive DNS resolver)" ;;
 		kuma) echo "Uptime Kuma (uptime monitor)" ;;
-		mrtg) echo "MRTG (traffic, load and memory graphs)" ;;
+		ntopng) echo "ntopng (network traffic analysis)" ;;
 		mikhmon) echo "Mikhmon (MikroTik hotspot monitor)" ;;
+		fail2ban) echo "fail2ban (bans SSH password guessers)" ;;
+		cloudflared) echo "cloudflared (Cloudflare Tunnel, remote access)" ;;
+		docker) echo "Docker (containers)" ;;
+		mrtg) echo "MRTG (traffic, load and memory graphs)" ;;
 	esac
 }
-svc_needs() {  # archive packages a service uses
+svc_needs() {  # packages a service uses (from the archive unless noted)
 	case $1 in
+		unbound) echo unbound dns-root-data ;;
 		kuma) echo nodejs npm iputils-ping ;;
-		mrtg) echo mrtg snmpd lighttpd ;;
+		ntopng) echo ntopng ;;  # from ntop's repository; Redis etc. come as dependencies
 		mikhmon) echo lighttpd php-cgi php-cli ;;
+		fail2ban) echo fail2ban nftables ;;
+		cloudflared) echo cloudflared ;;  # from Cloudflare's repository
+		docker) echo docker.io docker-cli docker-compose ;;
+		mrtg) echo mrtg snmpd lighttpd ;;
 	esac
 }
 svc_units() {  # the units enable/disable acts on
 	case $1 in
 		pihole) echo pihole-FTL.service ;;
+		unbound) echo unbound.service ;;
 		kuma) echo uptime-kuma.service ;;
+		ntopng) echo ntopng.service ;;
+		mikhmon) echo blankon-mikhmon.service ;;
+		fail2ban) echo fail2ban.service ;;
+		cloudflared) echo blankon-cloudflared.service ;;
+		docker) echo docker.service docker.socket ;;
 		mrtg)
 			echo blankon-mrtg.timer blankon-mrtg-web.service
 			# snmpd only if this tool installed it; otherwise it is the admin's.
 			if pkg_listed snmpd "$OURS_PKGS"; then echo snmpd.service; fi
 			;;
-		mikhmon) echo blankon-mikhmon.service ;;
 	esac
 }
-is_installed() {
+is_installed() {  # installed by this tool (an admin's own install is not ours)
 	case $1 in
 		pihole) [ -x /usr/local/bin/pihole ] || [ -x /usr/bin/pihole-FTL ] ;;
+		unbound) [ -f "$UNBOUND_CONF" ] ;;
 		kuma) [ -f "$KUMA_DIR/server/server.js" ] ;;
-		mrtg) [ -f "$CONF_DIR/mrtg.cfg" ] ;;
+		ntopng) [ -f "$NTOP_LIST" ] && pkg_installed ntopng ;;
 		mikhmon) [ -f "$MIKHMON_DIR/admin.php" ] ;;
+		fail2ban) [ -f "$FAIL2BAN_CONF" ] ;;
+		cloudflared) [ -f "$CLOUDFLARED_ENV" ] ;;
+		docker) [ -f "$DOCKER_MARK" ] ;;
+		mrtg) [ -f "$CONF_DIR/mrtg.cfg" ] ;;
 	esac
 }
 main_unit() { svc_units "$1" | awk 'NR == 1 {print $1}'; }
@@ -123,23 +178,45 @@ is_running() {
 		*) systemctl is-active -q "$(main_unit "$1")" 2>/dev/null ;;
 	esac
 }
-svc_port() {
+svc_port() {  # web port; empty for services without a web interface
 	case $1 in
 		pihole) echo "${PIHOLE_PORT:-80}" ;;
 		kuma) echo "${KUMA_PORT:-3001}" ;;
-		mrtg) echo "${MRTG_PORT:-8080}" ;;
+		ntopng) echo "${NTOPNG_PORT:-3000}" ;;
 		mikhmon) echo "${MIKHMON_PORT:-8085}" ;;
+		mrtg) echo "${MRTG_PORT:-8080}" ;;
 	esac
 }
 svc_url() {
 	local ip port path=/
-	ip=$(main_ip) port=$(svc_port "$1")
+	port=$(svc_port "$1")
+	[ -n "$port" ] || return 0
+	ip=$(main_ip)
 	[ "$1" = pihole ] && path=/admin/
 	if [ "$port" = 80 ]; then echo "http://$ip$path"; else echo "http://$ip:$port$path"; fi
 }
+svc_info() {  # what the status line shows: the address, or a short state
+	local n
+	case $1 in
+		unbound)
+			if [ "$UNBOUND_MODE" = lan ]; then echo "DNS on $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")) port 53"
+			else echo "DNS on $UNBOUND_FOR_PIHOLE, for Pi-hole"; fi
+			;;
+		fail2ban)
+			n=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Currently banned/ {print $NF}')
+			echo "SSH guarded${n:+, $n banned now}"
+			;;
+		cloudflared) echo "tunnel, hostnames set in Cloudflare" ;;
+		docker)
+			n=$(docker ps -q 2>/dev/null | wc -l)
+			if [ "$(id -u)" -eq 0 ]; then echo "$n containers running"; else echo "Docker Engine"; fi
+			;;
+		*) svc_url "$1" ;;
+	esac
+}
 
-installed_list() { local s; for s in $SERVICES; do is_installed "$s" && echo "$s"; done; }
-missing_list() { local s; for s in $SERVICES; do is_installed "$s" || echo "$s"; done; }
+installed_list() { local s; for s in $SERVICES; do is_installed "$s" && echo "$s"; done; return 0; }
+missing_list() { local s; for s in $SERVICES; do is_installed "$s" || echo "$s"; done; return 0; }
 
 join_and() {  # join_and A B C -> "A, B and C"
 	local out=$1
@@ -174,6 +251,21 @@ free_port() {  # free_port PREFERRED FALLBACK...: first port nobody listens on
 }
 random_string() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-12}"; }
 
+local_net() {  # the network of the default interface, e.g. 192.168.18.0/24
+	local cidr a b c d len n mask
+	cidr=$(ip -4 -o addr show dev "$(default_iface)" scope global 2>/dev/null | awk '{print $4; exit}')
+	[ -n "$cidr" ] || return 0
+	len=${cidr#*/}
+	IFS=. read -r a b c d <<<"${cidr%/*}"
+	n=$(( (a << 24) | (b << 16) | (c << 8) | d ))
+	mask=$(( len ? (0xffffffff << (32 - len)) & 0xffffffff : 0 ))
+	n=$(( n & mask ))
+	echo "$((n >> 24 & 255)).$((n >> 16 & 255)).$((n >> 8 & 255)).$((n & 255))/$len"
+}
+# Something other than systemd-resolved's local stub answers on port 53.
+dns_port_busy() { ss -Hlun 'sport = :53' 2>/dev/null | awk '{print $4}' | grep -vqE '^127\.0\.0\.5[34]:'; }
+human_users() { getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ {print $1}'; }
+
 # ---------------------------------------------------------------- questions
 # Each returns 1 when the user cancels.
 
@@ -196,47 +288,68 @@ ask_port() {  # ask_port VAR "Service" DEFAULT TAKEN...
 	done
 }
 
-ask_pihole_iface() {  # [force]: also ask when there is only one interface
-	local items=() i ip def
+ask_iface() {  # ask_iface VAR TITLE TEXT [force]: an interface with an IPv4 address
+	local var=$1 items=() i ip def v
 	for i in $(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//'); do
-		[ "$i" = lo ] && continue
+		case $i in lo|docker*|veth*|br-*) continue ;; esac
 		ip=$(iface_ip "$i")
 		[ -n "$ip" ] && items+=("$i" "$ip")
 	done
 	[ ${#items[@]} -gt 0 ] || { msg "No network" "No network interface has an IPv4 address. Connect the network first."; return 1; }
-	def=${PIHOLE_IFACE:-$(default_iface)}
-	if [ ${#items[@]} -eq 2 ] && [ "${1:-}" != force ]; then
-		PIHOLE_IFACE=${items[0]}
+	def=${!var:-$(default_iface)}
+	if [ ${#items[@]} -eq 2 ] && [ "${4:-}" != force ]; then
+		v=${items[0]}
 	else
-		PIHOLE_IFACE=$(wt --title "Pi-hole: network interface" --default-item "$def" --menu \
-"Pi-hole answers DNS queries arriving on this interface." 15 64 6 "${items[@]}") || return 1
+		v=$(wt --title "$2" --default-item "$def" --menu "$3" 15 64 6 "${items[@]}") || return 1
 	fi
-	if iface_is_dhcp "$PIHOLE_IFACE"; then
-		msg "Pi-hole: fixed address needed" \
-"$PIHOLE_IFACE got $(iface_ip "$PIHOLE_IFACE") from DHCP.
-
-Devices will use this address as their DNS server, so it must not change. Reserve it in your router's DHCP settings (or give this machine a static address) before pointing devices at Pi-hole." 14 72
-	fi
+	printf -v "$var" '%s' "$v"
 }
 
-ask_pihole_dns() {  # default Cloudflare; any IPv4 servers may be typed instead
-	local d ok v=${PIHOLE_DNS:-1.1.1.1}
+dhcp_warning() {  # dhcp_warning IFACE SERVICE: a DNS server's address must stay
+	iface_is_dhcp "$1" || return 0
+	msg "$2: fixed address needed" \
+"$1 got $(iface_ip "$1") from DHCP.
+
+Devices will use this address as their DNS server, so it must not change. Reserve it in your router's DHCP settings (or give this machine a static address) before pointing devices at $2." 14 72
+}
+
+ask_pihole_iface() {  # [force]: also ask when there is only one interface
+	ask_iface PIHOLE_IFACE "Pi-hole: network interface" "Pi-hole answers DNS queries arriving on this interface." "${1:-}" || return 1
+	dhcp_warning "$PIHOLE_IFACE" Pi-hole
+}
+
+unbound_for_pihole() {  # Unbound is (or is being) installed to serve Pi-hole
+	{ is_installed unbound && [ "$UNBOUND_MODE" != lan ]; } || pkg_listed unbound "$CHOSEN"
+}
+
+ask_pihole_dns() {  # default Cloudflare (Unbound when there is one); any IPv4 servers may be typed instead
+	local d ok v=${PIHOLE_DNS:-1.1.1.1} note=""
+	if [ -z "$PIHOLE_DNS" ] && unbound_for_pihole; then v=$UNBOUND_FOR_PIHOLE; fi
+	unbound_for_pihole && note=" $UNBOUND_FOR_PIHOLE is Unbound on this machine."
 	while :; do
 		v=$(wt --title "Pi-hole: upstream DNS" --inputbox \
-"Pi-hole blocks ads itself and asks this DNS server for every other name.
+"Pi-hole blocks ads itself and asks this DNS server for every other name.$note
 
-The default is Cloudflare. Other choices: 8.8.8.8 (Google), 9.9.9.9 (Quad9, also blocks malware) or your router's address. Several servers: separate them with spaces.
+Other choices: 1.1.1.1 (Cloudflare), 8.8.8.8 (Google), 9.9.9.9 (Quad9, also blocks malware) or your router's address. Several servers: separate them with spaces.
 
-You can change this later here or in Pi-hole's web interface (Settings > DNS)." 16 72 "$v") || return 1
+You can change this later here or in Pi-hole's web interface (Settings > DNS)." 17 72 "$v") || return 1
 		ok=1
 		[ -n "$v" ] || ok=0
 		for d in $v; do valid_ipv4 "${d%#*}" || ok=0; done
 		if [ "$ok" -eq 1 ]; then PIHOLE_DNS=$(echo $v); return 0; fi
-		msg "Invalid address" "\"$v\" is not a list of IPv4 addresses, e.g. 1.1.1.1 or 1.1.1.1 1.0.0.1"
+		msg "Invalid address" "\"$v\" is not a list of IPv4 addresses, e.g. 1.1.1.1 or 1.1.1.1 1.0.0.1 (add #PORT for another port)"
 	done
 }
 
 ask_pihole() {
+	if dns_port_busy; then
+		msg "Port 53 in use" "Something already answers DNS on port 53:
+
+$(ss -Hlunp 'sport = :53' | awk '{print $4, $6}' | grep -vE '^127\.0\.0\.5[34]:' | cut -c1-66 | head -3)
+
+Pi-hole needs this port. If it is Unbound, switch it to \"only for Pi-hole\" under Change settings first." 15 72
+		return 1
+	fi
 	ask_pihole_iface || return 1
 	ask_pihole_dns || return 1
 	ask_port PIHOLE_PORT "Pi-hole" "$(free_port 80 8081 8090)" $1 || return 1
@@ -244,6 +357,111 @@ ask_pihole() {
 }
 
 ask_kuma() { ask_port KUMA_PORT "Uptime Kuma" "$(free_port 3001 3002 3003)" $1; }
+
+ask_unbound() {
+	if is_installed pihole || pkg_listed pihole "$CHOSEN"; then
+		UNBOUND_MODE=pihole
+		msg "Unbound" "Unbound will answer on $UNBOUND_FOR_PIHOLE (this machine only) and Pi-hole will use it as its upstream DNS server.
+
+Unbound looks names up itself, starting at the root DNS servers, so no single DNS provider (Cloudflare, Google, ...) sees all your queries. It also checks DNSSEC signatures." 14 72
+		return 0
+	fi
+	UNBOUND_MODE=$(wt --title "Unbound" --notags --default-item "${UNBOUND_MODE:-lan}" --menu \
+"Unbound looks names up itself, starting at the root DNS servers, so no single DNS provider sees all your queries.
+
+How will it be used?" 15 76 2 \
+		lan "As the DNS server of the network (port 53)" \
+		pihole "Only for a Pi-hole installed later ($UNBOUND_FOR_PIHOLE)") || return 1
+	[ "$UNBOUND_MODE" = lan ] || return 0
+	if dns_port_busy; then
+		msg "Port 53 in use" "Something already answers DNS on port 53:\n\n$(ss -Hlunp 'sport = :53' | awk '{print $4, $6}' | cut -c1-66 | head -3)" 13 72
+		return 1
+	fi
+	ask_iface UNBOUND_IFACE "Unbound: network interface" "Unbound answers DNS queries arriving on this interface." || return 1
+	dhcp_warning "$UNBOUND_IFACE" Unbound
+}
+
+ask_ntopng_ifaces() {
+	local items=() i ip on chosen def
+	def=$(default_iface)
+	for i in $(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//'); do
+		case $i in lo|docker*|veth*|br-*) continue ;; esac
+		ip=$(iface_ip "$i")
+		on=OFF
+		if [ -n "$NTOPNG_IFACES" ]; then pkg_listed "$i" "$NTOPNG_IFACES" && on=ON
+		elif [ "$i" = "$def" ]; then on=ON; fi
+		items+=("$i" "${ip:-no IPv4 address}" "$on")
+	done
+	[ ${#items[@]} -gt 0 ] || { msg "No network" "No network interface found."; return 1; }
+	while :; do
+		chosen=$(wt --title "ntopng: interfaces" --separate-output --checklist \
+"Watch the traffic on these interfaces (Space toggles, Enter confirms):" 15 64 6 "${items[@]}") || return 1
+		chosen=$(echo $chosen)
+		[ -n "$chosen" ] && { NTOPNG_IFACES=$chosen; return 0; }
+		msg "ntopng" "Choose at least one interface."
+	done
+}
+
+ask_ntopng() {
+	ask_port NTOPNG_PORT "ntopng" "$(free_port 3000 3002 3005)" $1 || return 1
+	ask_ntopng_ifaces
+}
+
+ask_f2b_maxretry() {
+	ask_text F2B_MAXRETRY "fail2ban: attempts" "How many failed SSH logins within 10 minutes get an address banned?" \
+		"${F2B_MAXRETRY:-5}" '^[1-9][0-9]?$' "Write a number from 1 to 99."
+}
+ask_f2b_bantime() {
+	ask_text F2B_BANTIME "fail2ban: ban time" \
+"How long a ban lasts: a number followed by m (minutes), h (hours), d (days) or w (weeks), e.g. 30m, 1h or 1d." \
+		"${F2B_BANTIME:-1h}" '^[1-9][0-9]*[mhdw]$' "Write e.g. 30m, 1h, 1d or 1w." 11
+}
+ask_f2b_ignore() {
+	local net
+	net=$(local_net)
+	ask_text F2B_IGNORE "fail2ban: never ban" \
+"Addresses or networks that are never banned, separated by spaces.
+
+Add the network you manage this machine from, so that mistyped passwords cannot lock you out${net:+, e.g. $net}. Leave it out if untrusted devices (hotspot users) share that network." \
+		"${F2B_IGNORE:-127.0.0.1/8 ::1}" '^[0-9A-Fa-f:./ ]+$' "Write addresses like 192.168.1.10 or networks like 192.168.1.0/24, separated by spaces." 14
+}
+ask_fail2ban() {
+	ask_f2b_maxretry || return 1
+	ask_f2b_bantime || return 1
+	ask_f2b_ignore
+}
+
+cf_token_ok() {  # a tunnel token is base64 JSON with the keys a, t and s
+	local t=$1 j
+	while [ $(( ${#t} % 4 )) -ne 0 ]; do t+="="; done
+	j=$(printf '%s' "$t" | tr '_-' '/+' | base64 -d 2>/dev/null || true)
+	[[ $j == *'"t"'* && $j == *'"s"'* ]]
+}
+ask_cloudflared() {
+	local v t
+	while :; do
+		v=$(wt --title "cloudflared: tunnel token" --inputbox \
+"In the Cloudflare dashboard: Zero Trust > Networks > Tunnels > Create a tunnel > Cloudflared. Name it, then copy the install command it shows and paste it here (the token is taken out of it), or paste only the token.
+
+Which addresses the tunnel serves (e.g. pihole.example.com to http://localhost:80) is set there too, under Public hostnames." 16 76 "$CF_TOKEN") || return 1
+		t=$(grep -oE 'eyJ[A-Za-z0-9+/=_-]{40,}' <<<"$v" | head -n1 || true)
+		if [ -n "$t" ] && cf_token_ok "$t"; then CF_TOKEN=$t; return 0; fi
+		msg "Invalid token" "That does not look like a tunnel token: a long text starting with eyJ, found in the install command the dashboard shows for the tunnel."
+	done
+}
+
+ask_docker() {  # [MEMBERS]: who is checked at first (default: the user running sudo)
+	local items=() u on chosen def=${DOCKER_USERS:-${SUDO_USER:-}}
+	[ $# -gt 0 ] && def=$1
+	for u in $(human_users); do
+		pkg_listed "$u" "$def" && on=ON || on=OFF
+		items+=("$u" "" "$on")
+	done
+	[ ${#items[@]} -gt 0 ] || { DOCKER_USERS=""; return 0; }
+	chosen=$(wt --title "Docker: users" --separate-output --checklist \
+"These users may run docker without sudo (they join the docker group). That is as good as root access, so choose only administrators. Choose none to always use sudo docker." 15 70 5 "${items[@]}") || return 1
+	DOCKER_USERS=$(echo $chosen)
+}
 
 ask_mrtg_targets() {
 	local t ok v=$MRTG_TARGETS
@@ -374,6 +592,10 @@ job_exit() {
 	exit "$rc"
 }
 
+# Call run_job as a statement of its own and test $? afterwards: bash
+# ignores set -e in everything a command runs when that command is part of
+# an && / || list or an if condition, subshells included, so a failing step
+# would not stop the job.
 run_job() {  # run_job TITLE STEP...: each STEP is a function name
 	local title=$1 rc
 	shift
@@ -817,6 +1039,337 @@ uninstall_mikhmon() {
 	apt_remove mikhmon
 }
 
+# ---- third-party apt repositories (ntopng, cloudflared)
+
+add_apt_source() {  # add_apt_source LIST KEYRING KEYFILE LINE...: a signed repository
+	local list=$1
+	install -m 644 "$3" "$2"
+	shift 3
+	{
+		echo "# Added by blankon-edge-monitoring-setup; removed when the service is uninstalled there."
+		printf '%s\n' "$@"
+	} > "$list.new"
+	mv "$list.new" "$list"
+	APT_UPDATED=0  # apt_install must read the new repository
+}
+
+# ---- Unbound
+
+pihole_uses_unbound() { ftl_get dns.upstreams | grep -qF "$UNBOUND_FOR_PIHOLE"; }
+
+unbound_write_conf() {
+	install -d -m 755 "$(dirname "$UNBOUND_CONF")"
+	{
+		echo "# Written by blankon-edge-monitoring-setup; change it there (Change settings)."
+		echo "server:"
+		if [ "$UNBOUND_MODE" = lan ]; then
+			cat <<EOF
+    interface: 127.0.0.1
+    interface: $(iface_ip "$UNBOUND_IFACE")
+    port: 53
+    access-control: 127.0.0.0/8 allow
+    access-control: 10.0.0.0/8 allow
+    access-control: 100.64.0.0/10 allow
+    access-control: 172.16.0.0/12 allow
+    access-control: 192.168.0.0/16 allow
+EOF
+		else
+			printf '    interface: 127.0.0.1\n    port: 5335\n'
+		fi
+		# As recommended for Pi-hole: https://docs.pi-hole.net/guides/dns/unbound/
+		cat <<'EOF'
+    do-ip6: no
+    prefer-ip6: no
+    harden-glue: yes
+    harden-dnssec-stripped: yes
+    use-caps-for-id: no
+    edns-buffer-size: 1232
+    prefetch: yes
+    num-threads: 1
+    private-address: 192.168.0.0/16
+    private-address: 169.254.0.0/16
+    private-address: 172.16.0.0/12
+    private-address: 10.0.0.0/8
+    private-address: fd00::/8
+    private-address: fe80::/10
+EOF
+	} > "$UNBOUND_CONF.new"
+	mv "$UNBOUND_CONF.new" "$UNBOUND_CONF"
+	# The DNSSEC root key is made from dns-root-data on Unbound's first start;
+	# unbound-checkconf wants it already.
+	if [ ! -e /var/lib/unbound/root.key ] && [ -x /usr/libexec/unbound-helper ]; then
+		/usr/libexec/unbound-helper root_trust_anchor_update || true
+	fi
+	unbound-checkconf
+}
+
+dns_probe() {  # dns_probe ADDRESS PORT: an A query for example.com gets a NOERROR answer
+	timeout 4 bash -c 'exec 3<>"/dev/udp/$1/$2"
+		printf "\x42\x42\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01" >&3
+		head -c 4 <&3' _ "$1" "$2" 2>/dev/null | od -An -tx1 | grep -q '42 42 81 80'
+}
+
+unbound_wait() {
+	local addr=127.0.0.1 port=5335 i
+	[ "$UNBOUND_MODE" = lan ] && port=53
+	for ((i = 0; i < 30; i++)); do dns_probe "$addr" "$port" && return 0; sleep 1; done
+	echo "Unbound does not answer on $addr port $port"
+	journalctl -u unbound.service -n 20 --no-pager -o cat || true
+	return 1
+}
+
+install_unbound() {
+	progress 2 "Unbound: installing"
+	apt_install unbound
+	progress 60 "Unbound: writing settings"
+	unbound_write_conf
+	save_state
+	systemctl enable unbound.service
+	systemctl restart unbound.service
+	progress 80 "Unbound: looking up a name"
+	unbound_wait
+	if is_installed pihole && [ "$UNBOUND_MODE" = pihole ] && ! pihole_uses_unbound; then
+		progress 90 "Pi-hole: using Unbound as upstream DNS"
+		PIHOLE_DNS=$UNBOUND_FOR_PIHOLE
+		change_pihole_dns
+	fi
+}
+
+uninstall_unbound() {
+	if is_installed pihole && pihole_uses_unbound; then
+		progress 2 "Pi-hole: switching upstream DNS to 1.1.1.1"
+		PIHOLE_DNS=1.1.1.1
+		change_pihole_dns
+	fi
+	progress 10 "Unbound: stopping"
+	rm -f "$UNBOUND_CONF"
+	if pkg_listed unbound "$OURS_PKGS"; then
+		systemctl disable --now unbound.service || true
+	else
+		systemctl try-restart unbound.service || true  # the admin's own Unbound
+	fi
+	progress 30 "Unbound: removing packages"
+	UNBOUND_MODE="" UNBOUND_IFACE=""
+	apt_remove unbound
+}
+
+# ---- ntopng
+
+ntop_repo_path() {  # this machine's part of ntop's repository; empty: none
+	case $(dpkg --print-architecture) in
+		amd64) echo "$NTOP_DIST x64" ;;
+		arm64) echo "${NTOP_DIST}_pi arm64" ;;
+	esac
+}
+
+ntopng_write_conf() {
+	local i
+	{
+		echo "# Written by blankon-edge-monitoring-setup; change it there (Change settings)."
+		echo "-G=/var/run/ntopng.pid"
+		echo "-w=$NTOPNG_PORT"
+		echo "-W=0"
+		for i in $NTOPNG_IFACES; do echo "-i=$i"; done
+	} > "$NTOPNG_CONF"
+}
+
+install_ntopng() {
+	local path dist arch
+	path=$(ntop_repo_path)
+	[ -n "$path" ] || { echo "ntop publishes no packages for $(dpkg --print-architecture)"; return 1; }
+	dist=${path% *} arch=${path#* }
+	progress 2 "ntopng: adding ntop's package repository"
+	# ntop's own repository package detects the distribution with
+	# lsb_release, which does not know BlankOn; take only its key.
+	curl -fsSL "$NTOP_REPO/$dist/all/apt-ntop-stable.deb" -o "$JOB_TMP/apt-ntop.deb"
+	dpkg-deb -x "$JOB_TMP/apt-ntop.deb" "$JOB_TMP/apt-ntop"
+	add_apt_source "$NTOP_LIST" "$NTOP_KEYRING" "$JOB_TMP/apt-ntop/usr/share/keyrings/ntop-archive-keyring.gpg" \
+		"deb [signed-by=$NTOP_KEYRING] $NTOP_REPO/$dist/ $arch/" \
+		"deb [signed-by=$NTOP_KEYRING] $NTOP_REPO/$dist/ all/"
+	progress 8 "ntopng: installing ntopng and Redis (a few minutes)"
+	apt_install ntopng
+	progress 70 "ntopng: writing settings"
+	ntopng_write_conf
+	save_state
+	systemctl enable redis-server.service ntopng.service
+	systemctl start redis-server.service
+	systemctl restart ntopng.service
+	progress 80 "ntopng: starting (it prepares its data first, a few minutes on slow machines)"
+	wait_http ntopng.service "$NTOPNG_PORT" 420
+}
+
+uninstall_ntopng() {
+	progress 5 "ntopng: stopping"
+	systemctl disable --now ntopng.service || true
+	progress 15 "ntopng: removing packages"
+	NTOPNG_PORT="" NTOPNG_IFACES=""
+	# ntop-license's prerm disables ntop-service.service, a unit no package
+	# ships, and fails without it: put a placeholder there meanwhile.
+	local dummy=/run/systemd/system/ntop-service.service p left=()
+	printf '[Unit]\nDescription=Placeholder for removing ntop-license\n[Service]\nExecStart=/bin/true\n' > "$dummy"
+	systemctl daemon-reload
+	apt_remove ntopng
+	# ntopng-data and ntop-license arrive marked as installed by hand, so
+	# autoremove keeps them.
+	if ! pkg_installed ntopng; then
+		for p in ntopng-data ntop-license; do pkg_installed "$p" && left+=("$p"); done
+	fi
+	if [ ${#left[@]} -gt 0 ]; then
+		DEBIAN_FRONTEND=noninteractive apt-get purge -y "${left[@]}"
+		DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y
+	fi
+	rm -f "$dummy"
+	systemctl daemon-reload
+	rm -f "$NTOP_LIST" "$NTOP_KEYRING" /var/log/ntop-systemd.log
+	if [ "$DELETE_DATA" -eq 1 ]; then rm -rf /var/lib/ntopng; fi
+	save_state
+}
+
+# ---- fail2ban
+
+fail2ban_write_conf() {
+	install -d -m 755 "$(dirname "$FAIL2BAN_CONF")"
+	cat > "$FAIL2BAN_CONF.new" <<EOF
+# Written by blankon-edge-monitoring-setup; change it there (Change settings).
+# Debian's defaults-debian.conf reads sshd's log from the journal and bans
+# with nftables.
+[DEFAULT]
+bantime = $F2B_BANTIME
+findtime = 10m
+maxretry = $F2B_MAXRETRY
+ignoreip = $F2B_IGNORE
+
+[sshd]
+enabled = true
+EOF
+	mv "$FAIL2BAN_CONF.new" "$FAIL2BAN_CONF"
+}
+
+fail2ban_wait() {  # the sshd jail runs
+	local i
+	for ((i = 0; i < 40; i++)); do
+		fail2ban-client status sshd >/dev/null 2>&1 && return 0
+		sleep 1
+	done
+	echo "fail2ban's sshd jail is not running"
+	journalctl -u fail2ban.service -n 20 --no-pager -o cat || true
+	return 1
+}
+
+install_fail2ban() {
+	progress 2 "fail2ban: installing"
+	apt_install fail2ban
+	progress 70 "fail2ban: writing settings"
+	fail2ban_write_conf
+	save_state
+	systemctl enable fail2ban.service
+	systemctl restart fail2ban.service
+	progress 85 "fail2ban: starting the SSH jail"
+	fail2ban_wait
+}
+
+uninstall_fail2ban() {
+	progress 5 "fail2ban: stopping"
+	rm -f "$FAIL2BAN_CONF"
+	if pkg_listed fail2ban "$OURS_PKGS"; then
+		systemctl disable --now fail2ban.service || true
+	else
+		systemctl try-restart fail2ban.service || true  # the admin's own fail2ban
+	fi
+	progress 30 "fail2ban: removing packages"
+	F2B_MAXRETRY="" F2B_BANTIME="" F2B_IGNORE=""
+	apt_remove fail2ban
+}
+
+# ---- cloudflared
+
+cloudflared_set_token() {
+	install -d -m 755 "$CONF_DIR"
+	(umask 077 && printf 'TUNNEL_TOKEN=%s\n' "$CF_TOKEN" > "$CLOUDFLARED_ENV")
+}
+
+cloudflared_start() {  # (re)start and wait until Cloudflare registers a connection
+	local since i
+	since=$(date '+%Y-%m-%d %H:%M:%S')
+	systemctl daemon-reload
+	systemctl enable blankon-cloudflared.service
+	systemctl restart blankon-cloudflared.service
+	for ((i = 0; i < 45; i++)); do
+		journalctl -u blankon-cloudflared.service --since "$since" -o cat 2>/dev/null \
+			| grep -q 'Registered tunnel connection' && return 0
+		sleep 1
+	done
+	echo "cloudflared did not connect to Cloudflare"
+	journalctl -u blankon-cloudflared.service --since "$since" -n 20 --no-pager -o cat || true
+	return 1
+}
+
+install_cloudflared() {
+	progress 2 "cloudflared: adding Cloudflare's package repository"
+	curl -fsSL "$CF_REPO/cloudflare-main.gpg" -o "$JOB_TMP/cloudflare.gpg"
+	add_apt_source "$CF_LIST" "$CF_KEYRING" "$JOB_TMP/cloudflare.gpg" \
+		"deb [signed-by=$CF_KEYRING] $CF_REPO/cloudflared any main"
+	progress 10 "cloudflared: installing"
+	apt_install cloudflared
+	progress 60 "cloudflared: connecting the tunnel"
+	cloudflared_set_token
+	save_state
+	cloudflared_start
+}
+
+uninstall_cloudflared() {
+	progress 5 "cloudflared: stopping"
+	systemctl disable --now blankon-cloudflared.service || true
+	rm -f "$CLOUDFLARED_ENV"
+	progress 20 "cloudflared: removing packages"
+	apt_remove cloudflared
+	rm -f "$CF_LIST" "$CF_KEYRING"
+}
+
+# ---- Docker
+
+docker_members() { getent group docker | cut -d: -f4 | tr , ' '; }
+
+docker_set_users() {  # make the docker group exactly $DOCKER_USERS
+	local u
+	for u in $(docker_members); do pkg_listed "$u" "$DOCKER_USERS" || gpasswd -d "$u" docker; done
+	for u in $DOCKER_USERS; do pkg_listed "$u" "$(docker_members)" || usermod -aG docker "$u"; done
+}
+
+install_docker() {
+	progress 2 "Docker: installing Docker Engine, its CLI and Compose (a few minutes)"
+	apt_install docker
+	progress 80 "Docker: starting"
+	install -d -m 755 "$STATE_DIR"
+	touch "$DOCKER_MARK"
+	docker_set_users
+	save_state
+	systemctl enable docker.socket docker.service
+	systemctl restart docker.service
+	local i
+	for ((i = 0; i < 60; i++)); do docker info >/dev/null 2>&1 && return 0; sleep 1; done
+	echo "Docker does not answer"
+	journalctl -u docker.service -n 20 --no-pager -o cat || true
+	return 1
+}
+
+uninstall_docker() {
+	local ours=0
+	pkg_listed docker.io "$OURS_PKGS" && ours=1
+	rm -f "$DOCKER_MARK"
+	DOCKER_USERS=""
+	if [ "$ours" -eq 0 ]; then
+		# Docker was there before this tool: leave it running, and its data.
+		save_state
+		return 0
+	fi
+	progress 5 "Docker: stopping the containers and Docker"
+	systemctl disable --now docker.service docker.socket || true
+	progress 25 "Docker: removing packages"
+	apt_remove docker
+	if [ "$DELETE_DATA" -eq 1 ]; then rm -rf /var/lib/docker /var/lib/containerd; fi
+}
+
 # ---- changing an installed service
 
 # Pi-hole keeps its settings in pihole.toml; read and write them with FTL.
@@ -895,9 +1448,44 @@ mikhmon_current_admin() {
 	sed -n "s/^\$data\['mikhmon'\] = array ('1'=>'mikhmon<|<\([^']*\)'.*/\1/p" "$MIKHMON_DIR/include/config.php" 2>/dev/null
 }
 
+change_unbound_conf() {
+	progress 10 "Unbound: writing settings"
+	unbound_write_conf
+	save_state
+	systemctl restart unbound.service
+	unbound_wait
+}
+change_ntopng_conf() {
+	progress 10 "ntopng: writing settings"
+	ntopng_write_conf
+	save_state
+	systemctl restart ntopng.service
+	progress 30 "ntopng: starting (a few minutes on slow machines)"
+	wait_http ntopng.service "$NTOPNG_PORT" 420
+}
+change_ntopng_port() { change_ntopng_conf; }
+change_fail2ban_conf() {
+	progress 10 "fail2ban: writing settings"
+	fail2ban_write_conf
+	save_state
+	systemctl reload-or-restart fail2ban.service
+	fail2ban_wait
+}
+change_cloudflared_token() {
+	progress 10 "cloudflared: connecting with the new token"
+	cloudflared_set_token
+	cloudflared_start
+}
+change_docker_users() {
+	progress 10 "Docker: setting the docker group"
+	docker_set_users
+	save_state
+}
+
 other_ports() {  # ports used by installed services other than $1
 	local s out=""
 	for s in $(installed_list); do [ "$s" = "$1" ] || out+=" $(svc_port "$s")"; done
+	[ "$UNBOUND_MODE" = lan ] && is_installed unbound && out+=" 53"
 	[ "$1" = pihole ] || out+=" 53"
 	echo "$out"
 }
@@ -921,23 +1509,27 @@ screen_change_pihole() {
 				ask_port new_port "Pi-hole" "$PIHOLE_PORT" $(other_ports pihole) || continue
 				[ "$new_port" = "$old" ] && continue
 				PIHOLE_PORT=$new_port
-				run_job "Changing Pi-hole" change_pihole_port && change_done "Pi-hole" "The web interface is now at $(svc_url pihole)"
+				run_job "Changing Pi-hole" change_pihole_port
+				[ $? -eq 0 ] && change_done "Pi-hole" "The web interface is now at $(svc_url pihole)"
 				;;
 			dns)
 				old=$PIHOLE_DNS
 				ask_pihole_dns || continue
 				[ "$PIHOLE_DNS" = "$old" ] && continue
-				run_job "Changing Pi-hole" change_pihole_dns && change_done "Pi-hole" "Upstream DNS: ${PIHOLE_DNS// /, }"
+				run_job "Changing Pi-hole" change_pihole_dns
+				[ $? -eq 0 ] && change_done "Pi-hole" "Upstream DNS: ${PIHOLE_DNS// /, }"
 				;;
 			iface)
 				old=$PIHOLE_IFACE
 				ask_pihole_iface force || continue
 				[ "$PIHOLE_IFACE" = "$old" ] && continue
-				run_job "Changing Pi-hole" change_pihole_iface && change_done "Pi-hole" "Pi-hole now answers DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE"))."
+				run_job "Changing Pi-hole" change_pihole_iface
+				[ $? -eq 0 ] && change_done "Pi-hole" "Pi-hole now answers DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE"))."
 				;;
 			password)
 				ask_password PIHOLE_PASSWORD "Pi-hole: admin password" "New password for the Pi-hole web interface." || continue
-				run_job "Changing Pi-hole" change_pihole_password || continue
+				run_job "Changing Pi-hole" change_pihole_password
+				[ $? -eq 0 ] || continue
 				if [ "$PIHOLE_PW_GENERATED" -eq 1 ]; then change_done "Pi-hole" "New password: $PIHOLE_PASSWORD  (write it down)"
 				else change_done "Pi-hole" "The password was changed."; fi
 				;;
@@ -954,7 +1546,8 @@ screen_change_port() {  # screen_change_port SERVICE VAR
 	ask_port new_port "$name" "${!var}" $(other_ports "$svc") || return 0
 	[ "$new_port" = "${!var}" ] && return 0
 	printf -v "$var" '%s' "$new_port"
-	run_job "Changing $name" "change_${svc}_port" && change_done "$name" "$name is now at $(svc_url "$svc")"
+	run_job "Changing $name" "change_${svc}_port"
+	[ $? -eq 0 ] && change_done "$name" "$name is now at $(svc_url "$svc")"
 }
 
 screen_change_mrtg() {
@@ -970,7 +1563,8 @@ screen_change_mrtg() {
 				old=$MRTG_TARGETS
 				ask_mrtg_targets || continue
 				[ "$MRTG_TARGETS" = "$old" ] && continue
-				run_job "Changing MRTG" change_mrtg_devices && change_done "MRTG" "MRTG now graphs this machine${MRTG_TARGETS:+ and $MRTG_TARGETS}."
+				run_job "Changing MRTG" change_mrtg_devices
+				[ $? -eq 0 ] && change_done "MRTG" "MRTG now graphs this machine${MRTG_TARGETS:+ and $MRTG_TARGETS}."
 				;;
 			back) return 0 ;;
 		esac
@@ -992,7 +1586,8 @@ screen_change_mikhmon() {
 				ask_text MIKHMON_ADMIN "Mikhmon: admin account" "User name for logging in to Mikhmon:" \
 					"${MIKHMON_ADMIN:-mikhmon}" '^[A-Za-z0-9._-]{1,32}$' "Use 1-32 letters, digits, dots, dashes or underscores." || continue
 				ask_password MIKHMON_PASSWORD "Mikhmon: admin password" "Password for the Mikhmon user $MIKHMON_ADMIN." || continue
-				run_job "Changing Mikhmon" change_mikhmon_admin || continue
+				run_job "Changing Mikhmon" change_mikhmon_admin
+				[ $? -eq 0 ] || continue
 				if [ "$MIKHMON_PW_GENERATED" -eq 1 ]; then change_done "Mikhmon" "Login: $MIKHMON_ADMIN / $MIKHMON_PASSWORD  (write it down)"
 				else change_done "Mikhmon" "Login: $MIKHMON_ADMIN / the password you chose"; fi
 				;;
@@ -1001,15 +1596,152 @@ screen_change_mikhmon() {
 	done
 }
 
+screen_change_unbound() {
+	local c t old_mode old_if mode items
+	while :; do
+		items=()
+		if [ "$UNBOUND_MODE" = lan ]; then t="network: $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")) port 53"
+		else t="this machine: $UNBOUND_FOR_PIHOLE"; fi
+		items+=(mode "Answers on              $t")
+		if is_installed pihole; then
+			pihole_uses_unbound && t=yes || t="no: $(pihole_current; echo "${PIHOLE_DNS// /, }")"
+			items+=(pihole "Pi-hole uses Unbound    $t")
+		fi
+		items+=(back "Back")
+		c=$(wt --title "Change Unbound" --notags --menu "Current settings of Unbound:" 13 76 3 "${items[@]}") || return 0
+		case $c in
+			mode)
+				if is_installed pihole; then
+					msg "Unbound" "Pi-hole answers DNS on port 53, so Unbound serves only Pi-hole, on $UNBOUND_FOR_PIHOLE."
+					continue
+				fi
+				old_mode=$UNBOUND_MODE old_if=$UNBOUND_IFACE
+				mode=$(wt --title "Unbound" --notags --default-item "$UNBOUND_MODE" --menu "Where does Unbound answer?" 11 76 2 \
+					lan "As the DNS server of the network (port 53)" \
+					pihole "Only for a Pi-hole installed later ($UNBOUND_FOR_PIHOLE)") || continue
+				if [ "$mode" = lan ]; then
+					if [ "$old_mode" != lan ] && dns_port_busy; then
+						msg "Port 53 in use" "Something already answers DNS on port 53:\n\n$(ss -Hlunp 'sport = :53' | awk '{print $4, $6}' | cut -c1-66 | head -3)" 13 72
+						continue
+					fi
+					ask_iface UNBOUND_IFACE "Unbound: network interface" "Unbound answers DNS queries arriving on this interface." force || continue
+					dhcp_warning "$UNBOUND_IFACE" Unbound
+				fi
+				[ "$mode" = "$old_mode" ] && [ "$UNBOUND_IFACE" = "$old_if" ] && continue
+				UNBOUND_MODE=$mode
+				run_job "Changing Unbound" change_unbound_conf
+				if [ $? -eq 0 ]; then
+					change_done "Unbound" "Unbound now answers $(svc_info unbound | sed 's/^DNS //')."
+				else
+					UNBOUND_MODE=$old_mode UNBOUND_IFACE=$old_if
+				fi
+				;;
+			pihole)
+				if pihole_uses_unbound; then
+					wt --title "Pi-hole and Unbound" --yesno "Pi-hole uses Unbound now. Switch Pi-hole to 1.1.1.1 (Cloudflare) instead?" 9 72 || continue
+					PIHOLE_DNS=1.1.1.1
+				else
+					wt --title "Pi-hole and Unbound" --yesno "Make Pi-hole use Unbound ($UNBOUND_FOR_PIHOLE) as its upstream DNS server?" 9 72 || continue
+					PIHOLE_DNS=$UNBOUND_FOR_PIHOLE
+				fi
+				run_job "Changing Pi-hole" change_pihole_dns
+				[ $? -eq 0 ] && change_done "Pi-hole" "Upstream DNS: $PIHOLE_DNS"
+				;;
+			back) return 0 ;;
+		esac
+	done
+}
+
+screen_change_ntopng() {
+	local c old
+	while :; do
+		c=$(wt --title "Change ntopng" --notags --menu "Current settings of ntopng:" 13 74 3 \
+			port "Web port                $NTOPNG_PORT" \
+			ifaces "Watched interfaces      ${NTOPNG_IFACES// /, }" \
+			back "Back") || return 0
+		case $c in
+			port) screen_change_port ntopng NTOPNG_PORT ;;
+			ifaces)
+				old=$NTOPNG_IFACES
+				ask_ntopng_ifaces || continue
+				[ "$NTOPNG_IFACES" = "$old" ] && continue
+				run_job "Changing ntopng" change_ntopng_conf
+				[ $? -eq 0 ] && change_done "ntopng" "ntopng now watches ${NTOPNG_IFACES// /, }."
+				;;
+			back) return 0 ;;
+		esac
+	done
+}
+
+screen_change_fail2ban() {
+	local c old banned items ip
+	while :; do
+		banned=$(fail2ban-client status sshd 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*//p')
+		c=$(wt --title "Change fail2ban" --notags --menu "Current settings of fail2ban (SSH):" 15 76 5 \
+			maxretry "Failed logins allowed   $F2B_MAXRETRY in 10 minutes" \
+			bantime "Ban time                $F2B_BANTIME" \
+			ignore "Never banned            $(echo "$F2B_IGNORE" | cut -c1-40)" \
+			unban "Unban an address        ($(echo $banned | wc -w) banned now)" \
+			back "Back") || return 0
+		case $c in
+			maxretry|bantime|ignore)
+				old="$F2B_MAXRETRY $F2B_BANTIME $F2B_IGNORE"
+				case $c in
+					maxretry) ask_f2b_maxretry ;;
+					bantime) ask_f2b_bantime ;;
+					ignore) ask_f2b_ignore ;;
+				esac || continue
+				[ "$F2B_MAXRETRY $F2B_BANTIME $F2B_IGNORE" = "$old" ] && continue
+				run_job "Changing fail2ban" change_fail2ban_conf
+				[ $? -eq 0 ] && change_done "fail2ban" "fail2ban uses the new settings."
+				;;
+			unban)
+				[ -n "$banned" ] || { msg "fail2ban" "No address is banned now."; continue; }
+				items=()
+				for ip in $banned; do items+=("$ip" ""); done
+				ip=$(wt --title "Unban" --menu "Unban which address?" 15 60 6 "${items[@]}") || continue
+				if fail2ban-client set sshd unbanip "$ip" >>"$LOG" 2>&1; then change_done "fail2ban" "$ip is no longer banned."
+				else msg "fail2ban" "Unbanning $ip failed; see $LOG."; fi
+				;;
+			back) return 0 ;;
+		esac
+	done
+}
+
+screen_change_cloudflared() {
+	wt --title "Change cloudflared" --yesno \
+"The tunnel's public hostnames are set in the Cloudflare dashboard, not here.
+
+Replace the tunnel token (e.g. to connect this machine to another tunnel)?" 11 72 || return 0
+	CF_TOKEN=""
+	ask_cloudflared || return 0
+	run_job "Changing cloudflared" change_cloudflared_token
+	[ $? -eq 0 ] && change_done "cloudflared" "The tunnel is connected with the new token."
+}
+
+screen_change_docker() {
+	local old
+	old=$(docker_members | xargs)
+	ask_docker "$old" || return 0
+	[ "$DOCKER_USERS" = "$old" ] && return 0
+	run_job "Changing Docker" change_docker_users
+	[ $? -eq 0 ] && change_done "Docker" "docker group: ${DOCKER_USERS:-nobody}. Users log in again for it to take effect."
+}
+
 screen_change() {
 	local items=() s c
 	for s in $(installed_list); do items+=("$s" "$(svc_desc "$s")"); done
 	c=$(wt --title "Change settings" --notags --menu \
-"Which service? Its current settings are read from the system; nothing is reinstalled." 13 70 4 "${items[@]}") || return 0
+"Which service? Its current settings are read from the system; nothing is reinstalled." $(( ${#items[@]} / 2 + 9 )) 70 $(( ${#items[@]} / 2 )) "${items[@]}") || return 0
 	case $c in
 		pihole) screen_change_pihole ;;
+		unbound) screen_change_unbound ;;
 		kuma) screen_change_port kuma KUMA_PORT ;;
+		ntopng) screen_change_ntopng ;;
 		mikhmon) screen_change_mikhmon ;;
+		fail2ban) screen_change_fail2ban ;;
+		cloudflared) screen_change_cloudflared ;;
+		docker) screen_change_docker ;;
 		mrtg) screen_change_mrtg ;;
 	esac
 }
@@ -1025,35 +1757,43 @@ status_text() {
 		else
 			is_enabled "$s" && line+="enabled,  " || line+="disabled, "
 			is_running "$s" && line+="running   " || line+="stopped   "
-			line+=$(svc_url "$s")
+			line+=$(svc_info "$s")
 		fi
 		echo "$line"
 	done
 }
 
-screen_status() { msg "Status" "$(status_text)\n\nLog: $LOG" 14 76; }
+screen_status() { msg "Status" "$(status_text)\n\nLog: $LOG" 19 78; }
 
 screen_install() {
 	local missing items=() s chosen taken=""
 	ASK_PORT_OWN=""
 	missing=$(missing_list)
 	[ -n "$missing" ] || { msg "Install" "All services are installed."; return 0; }
-	for s in $missing; do items+=("$s" "$(svc_desc "$s")" ON); done
+	# The monitoring services are checked at first; the others are extras.
+	for s in $missing; do
+		case $s in pihole|kuma|mikhmon|mrtg) items+=("$s" "$(svc_desc "$s")" ON) ;; *) items+=("$s" "$(svc_desc "$s")" OFF) ;; esac
+	done
 	chosen=$(wt --title "Install services" --notags --separate-output --checklist \
-"Choose the services to install (Space toggles, Enter confirms).
-
-They run directly under systemd, no containers." 14 70 3 "${items[@]}") || return 0
+"Choose the services to install (Space toggles, Enter confirms). Each runs directly under systemd." \
+		"$(box_h $(( ${#items[@]} / 3 + 9 )))" 72 $(( ${#items[@]} / 3 )) "${items[@]}") || return 0
 	chosen=$(echo $chosen)
 	[ -n "$chosen" ] || return 0
+	CHOSEN=$chosen
 
 	# Ports already used by installed services are off-limits too.
 	for s in $(installed_list); do taken+=" $(svc_port "$s")"; done
 	for s in $chosen; do
 		case $s in
 			pihole) ask_pihole "$taken" || return 0; taken+=" $PIHOLE_PORT 53" ;;
+			unbound) ask_unbound || return 0 ;;
 			kuma) ask_kuma "$taken" || return 0; taken+=" $KUMA_PORT" ;;
-			mrtg) ask_mrtg "$taken" || return 0; taken+=" $MRTG_PORT" ;;
+			ntopng) ask_ntopng "$taken" || return 0; taken+=" $NTOPNG_PORT" ;;
 			mikhmon) ask_mikhmon "$taken" || return 0; taken+=" $MIKHMON_PORT" ;;
+			fail2ban) ask_fail2ban || return 0 ;;
+			cloudflared) ask_cloudflared || return 0 ;;
+			docker) ask_docker || return 0 ;;
+			mrtg) ask_mrtg "$taken" || return 0; taken+=" $MRTG_PORT" ;;
 		esac
 	done
 
@@ -1061,7 +1801,15 @@ They run directly under systemd, no containers." 14 70 3 "${items[@]}") || retur
 	for s in $chosen; do
 		case $s in
 			pihole) text+="\n  Pi-hole       DNS on $PIHOLE_IFACE ($(iface_ip "$PIHOLE_IFACE")), web port $PIHOLE_PORT\n                upstream DNS ${PIHOLE_DNS// /, }" ;;
+			unbound)
+				if [ "$UNBOUND_MODE" = lan ]; then text+="\n  Unbound       DNS server on $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")), port 53"
+				else text+="\n  Unbound       for Pi-hole, on $UNBOUND_FOR_PIHOLE"; fi
+				;;
 			kuma) text+="\n  Uptime Kuma   latest release, port $KUMA_PORT" ;;
+			ntopng) text+="\n  ntopng        Community edition, port $NTOPNG_PORT, watching ${NTOPNG_IFACES// /, }" ;;
+			fail2ban) text+="\n  fail2ban      SSH: $F2B_BANTIME ban after $F2B_MAXRETRY failed logins" ;;
+			cloudflared) text+="\n  cloudflared   tunnel token ${CF_TOKEN:0:6}...${CF_TOKEN: -4}" ;;
+			docker) text+="\n  Docker        Engine, CLI and Compose; docker group: ${DOCKER_USERS:-nobody}" ;;
 			mrtg) text+="\n  MRTG          this machine${MRTG_TARGETS:+ + $MRTG_TARGETS}, port $MRTG_PORT" ;;
 			mikhmon)
 				text+="\n  Mikhmon       port $MIKHMON_PORT, "
@@ -1071,32 +1819,51 @@ They run directly under systemd, no containers." 14 70 3 "${items[@]}") || retur
 				;;
 		esac
 	done
-	local src=("the BlankOn archive")
+	local src=("the BlankOn archive") repos=()
 	pkg_listed pihole "$chosen" && src+=("Pi-hole's site")
 	pkg_listed kuma "$chosen" || pkg_listed mikhmon "$chosen" && src+=("GitHub")
 	pkg_listed kuma "$chosen" && src+=("npm")
-	text+="\n\nThis downloads from $(join_and "${src[@]}").\n\nInstall now?"
-	wt --title "Ready to install" --yesno "$text" 16 78 || return 0
+	pkg_listed ntopng "$chosen" && repos+=("ntop's")
+	pkg_listed cloudflared "$chosen" && repos+=("Cloudflare's")
+	[ ${#repos[@]} -eq 1 ] && src+=("${repos[0]} repository")
+	[ ${#repos[@]} -eq 2 ] && src+=("${repos[0]} and ${repos[1]} repositories")
+	text+="\n\nThis downloads from $(join_and "${src[@]}")."
+	[ ${#repos[@]} -eq 1 ] && text+=" That repository stays configured, so apt keeps its packages up to date."
+	[ ${#repos[@]} -eq 2 ] && text+=" Those repositories stay configured, so apt keeps their packages up to date."
+	text+="\n\nInstall now?"
+	# Lines plus frame, buttons and room for wrapped lines.
+	wt --title "Ready to install" --yesno "$text" "$(box_h $(( $(text_h "$text") + 9 )))" 78 || return 0
 
+	# Unbound first: Pi-hole may use it from the start.
 	local steps=()
-	for s in $chosen; do steps+=("install_$s"); done
-	run_job "Installing" "${steps[@]}" || return 0
+	pkg_listed unbound "$chosen" && steps+=(install_unbound)
+	for s in $chosen; do [ "$s" = unbound ] || steps+=("install_$s"); done
+	run_job "Installing" "${steps[@]}"
+	[ $? -eq 0 ] || return 0
 
 	text="Installed:\n"
-	for s in $chosen; do text+="\n  $(printf '%-12s' "$(svc_name "$s")") $(svc_url "$s")"; done
+	for s in $chosen; do text+="\n  $(printf '%-12s' "$(svc_name "$s")") $(svc_info "$s")"; done
 	if pkg_listed pihole "$chosen"; then
 		text+="\n\nPi-hole web password: "
 		[ "$PIHOLE_PW_GENERATED" -eq 1 ] && text+="$PIHOLE_PASSWORD  (write it down)" || text+="the one you chose"
 		text+="\nChange it any time with: sudo pihole setpassword"
 		text+="\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$PIHOLE_IFACE")."
 	fi
+	if pkg_listed unbound "$chosen" && [ "$UNBOUND_MODE" = lan ]; then
+		text+="\n\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$UNBOUND_IFACE")."
+	fi
 	pkg_listed kuma "$chosen" && text+="\n\nUptime Kuma asks you to create its admin account on first visit."
+	pkg_listed ntopng "$chosen" && text+="\n\nntopng: log in as admin / admin; it asks for a new password at once."
+	pkg_listed cloudflared "$chosen" && text+="\n\ncloudflared is connected. Add public hostnames to the tunnel in the Cloudflare dashboard."
+	if pkg_listed docker "$chosen" && [ -n "$DOCKER_USERS" ]; then
+		text+="\n\nDocker: ${DOCKER_USERS// /, } can use docker after logging in again."
+	fi
 	pkg_listed mrtg "$chosen" && text+="\n\nMRTG draws its first graph points after 10 minutes."
 	if pkg_listed mikhmon "$chosen" && [ "$MIKHMON_REUSE" -eq 0 ]; then
 		text+="\n\nMikhmon login: $MIKHMON_ADMIN / "
 		[ "$MIKHMON_PW_GENERATED" -eq 1 ] && text+="$MIKHMON_PASSWORD  (write it down)" || text+="the password you chose"
 	fi
-	msg "Installation complete" "$text" 22 76
+	msg "Installation complete" "$text" $(( $(text_h "$text") + 6 )) 78
 }
 
 screen_enable() {
@@ -1106,7 +1873,8 @@ screen_enable() {
 		is_enabled "$s" && items+=("$s" "$(svc_desc "$s")" ON) || items+=("$s" "$(svc_desc "$s")" OFF)
 	done
 	chosen=$(wt --title "Enable or disable" --notags --separate-output --checklist \
-"Checked services run now and start at boot. Unchecked ones are stopped and stay off; their settings and data are kept." 14 72 3 "${items[@]}") || return 0
+"Checked services run now and start at boot. Unchecked ones are stopped and stay off; their settings and data are kept." \
+		"$(box_h $(( ${#items[@]} / 3 + 10 )))" 72 $(( ${#items[@]} / 3 )) "${items[@]}") || return 0
 	chosen=$(echo $chosen)
 	local changes=""
 	for s in $installed; do
@@ -1120,6 +1888,14 @@ screen_enable() {
 	if pkg_listed -pihole "$changes"; then
 		wt --title "Disable Pi-hole?" --yesno \
 "Devices that use this machine as their DNS server lose name resolution while Pi-hole is off.\n\nDisable it anyway?" 11 70 || return 0
+	fi
+	if pkg_listed -unbound "$changes"; then
+		local who=""
+		[ "$UNBOUND_MODE" = lan ] && who="Devices that use this machine as their DNS server"
+		is_installed pihole && pihole_uses_unbound && who="Pi-hole, and the devices using it,"
+		if [ -n "$who" ]; then
+			wt --title "Disable Unbound?" --yesno "$who cannot look up names while Unbound is off.\n\nDisable it anyway?" 11 70 || return 0
+		fi
 	fi
 	local c
 	for c in $changes; do
@@ -1140,7 +1916,8 @@ screen_uninstall() {
 	installed=$(installed_list)
 	for s in $installed; do items+=("$s" "$(svc_desc "$s")" OFF); done
 	chosen=$(wt --title "Uninstall" --notags --separate-output --checklist \
-"Choose the services to remove (Space toggles, Enter confirms)." 13 70 3 "${items[@]}") || return 0
+"Choose the services to remove (Space toggles, Enter confirms)." \
+		"$(box_h $(( ${#items[@]} / 3 + 8 )))" 72 $(( ${#items[@]} / 3 )) "${items[@]}") || return 0
 	chosen=$(echo $chosen)
 	[ -n "$chosen" ] || return 0
 	for s in $chosen; do names+="${names:+, }$(svc_name "$s")"; done
@@ -1150,19 +1927,29 @@ screen_uninstall() {
 	pkg_listed kuma "$chosen" && data_q+="\n  Uptime Kuma: monitors, history and accounts"
 	pkg_listed mrtg "$chosen" && data_q+="\n  MRTG: the collected graphs"
 	pkg_listed mikhmon "$chosen" && data_q+="\n  Mikhmon: admin account, routers and logos"
+	pkg_listed ntopng "$chosen" && data_q+="\n  ntopng: traffic history and its settings"
+	pkg_listed docker "$chosen" && pkg_listed docker.io "$OURS_PKGS" && data_q+="\n  Docker: all images, containers and volumes"
 	if [ -n "$data_q" ]; then
 		if wt --title "Delete data?" --defaultno --yesno \
-"Also delete the data?$data_q\n\nChoose No to keep it for a later reinstall." 13 70; then
+"Also delete the data?$data_q\n\nChoose No to keep it for a later reinstall." $(( $(text_h "$data_q") + 9 )) 70; then
 			DELETE_DATA=1
 		fi
 	fi
 	local warn=""
-	pkg_listed pihole "$chosen" && warn="\n\nPi-hole is removed completely, settings and statistics included. Devices using it as DNS server must be switched to another one."
-	wt --title "Uninstall" --defaultno --yesno "Remove $names?$warn" 13 72 || return 0
+	pkg_listed pihole "$chosen" && warn+="\n\nPi-hole is removed completely, settings and statistics included. Devices using it as DNS server must be switched to another one."
+	if pkg_listed unbound "$chosen" && ! pkg_listed pihole "$chosen" && is_installed pihole && pihole_uses_unbound; then
+		warn+="\n\nPi-hole uses Unbound; it is switched to 1.1.1.1 (Cloudflare)."
+	fi
+	if pkg_listed docker "$chosen"; then
+		if pkg_listed docker.io "$OURS_PKGS"; then warn+="\n\nDocker and all running containers are stopped."
+		else warn+="\n\nDocker was installed before this tool, so it stays; only this tool forgets it."; fi
+	fi
+	wt --title "Uninstall" --defaultno --yesno "Remove $names?$warn" "$(box_h $(( $(text_h "$warn") + 7 )))" 74 || return 0
 
 	local steps=()
 	for s in $chosen; do steps+=("uninstall_$s"); done
-	run_job "Uninstalling" "${steps[@]}" || return 0
+	run_job "Uninstalling" "${steps[@]}"
+	[ $? -eq 0 ] || return 0
 	msg "Uninstalled" "Removed: $names."
 }
 
@@ -1170,6 +1957,7 @@ main_menu() {
 	local items choice
 	while :; do
 		load_state
+		CHOSEN=""
 		# Pi-hole may have been changed in its web interface, or installed
 		# before this tool: take its settings from the system.
 		if is_installed pihole; then pihole_current; pihole_root_redirect || true; fi
@@ -1181,8 +1969,10 @@ main_menu() {
 		items=(status "Show status and addresses")
 		[ -n "$(missing_list)" ] && items+=(install "Install more services")
 		items+=(change "Change settings" enable "Enable or disable services" uninstall "Uninstall services" quit "Quit")
-		choice=$(wt --title "Monitoring services" --notags --menu \
-"$(status_text)" 19 78 6 "${items[@]}") || return 0
+		local text
+		text=$(status_text)
+		choice=$(wt --title "Edge services" --notags --menu "$text" \
+			"$(box_h $(( $(text_h "$text") + ${#items[@]} / 2 + 8 )))" 78 $(( ${#items[@]} / 2 )) "${items[@]}") || return 0
 		case $choice in
 			status) screen_status ;;
 			install) screen_install ;;
