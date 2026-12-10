@@ -284,6 +284,11 @@ password_ok() {
 	[[ $1 =~ [^a-zA-Z0-9] ]] && kinds=$((kinds + 1))
 	[ "$kinds" -ge 2 ]
 }
+# ntopng's login page only submits passwords of 5 to 128 characters, all
+# in Latin-1 (its password field's pattern); others could never be typed.
+ntopng_password_ok() {
+	[ ${#1} -ge 5 ] && [ ${#1} -le 128 ] && printf '%s' "$1" | iconv -f UTF-8 -t ISO-8859-1 >/dev/null 2>&1
+}
 random_password() { local p; until password_ok "${p:-}"; do p=$(random_string 12); done; echo "$p"; }
 
 local_net() {  # the network of the default interface, e.g. 192.168.18.0/24
@@ -580,7 +585,8 @@ Use one user name and password for all of them?" 13 72 2 \
 	ACCOUNT_SHARED=1
 	ask_text ADMIN_USER "Admin account" "User name for $(account_services):" \
 		"${ADMIN_USER:-admin}" "$USER_RE" "$USER_HINT" || return 1
-	ask_password ADMIN_PASSWORD "Admin account" "Password for $ADMIN_USER." || return 1
+	ask_password ADMIN_PASSWORD "Admin account" "Password for $ADMIN_USER." \
+		"$(pkg_listed ntopng "$CHOSEN" && echo ntopng)" || return 1
 	PIHOLE_PASSWORD=$ADMIN_PASSWORD PIHOLE_PW_GENERATED=$ADMIN_PW_GENERATED
 	MIKHMON_ADMIN=$ADMIN_USER MIKHMON_PASSWORD=$ADMIN_PASSWORD MIKHMON_PW_GENERATED=$ADMIN_PW_GENERATED
 	KUMA_USER=$ADMIN_USER KUMA_PASSWORD=$ADMIN_PASSWORD KUMA_PW_GENERATED=$ADMIN_PW_GENERATED
@@ -683,7 +689,7 @@ ask_ntopng() {
 	ask_text NTOPNG_USER "ntopng: admin account" \
 "User name for logging in to ntopng. ntopng's built-in admin gets the same password, so admin / admin stops working." \
 		"${NTOPNG_USER:-admin}" "$USER_RE" "$USER_HINT" 11 || return 1
-	ask_password NTOPNG_PASSWORD "ntopng: admin password" "Password for the ntopng user $NTOPNG_USER."
+	ask_password NTOPNG_PASSWORD "ntopng: admin password" "Password for the ntopng user $NTOPNG_USER." ntopng
 }
 
 ask_f2b_maxretry() {
@@ -772,7 +778,7 @@ ask_text() {  # ask_text VAR TITLE TEXT DEFAULT REGEX HINT [height]
 	done
 }
 
-ask_password() {  # ask_password VAR TITLE TEXT: empty = random; sets ${VAR}_GENERATED
+ask_password() {  # ask_password VAR TITLE TEXT [ntopng]: empty = random; sets ${VAR}_GENERATED
 	local p1 p2
 	while :; do
 		p1=$(wt --title "$2" --passwordbox "$3\n\nLeave it empty to get a random one, shown at the end." 11 64) || return 1
@@ -780,6 +786,10 @@ ask_password() {  # ask_password VAR TITLE TEXT: empty = random; sets ${VAR}_GEN
 			printf -v "$1" '%s' "$(random_password)"
 			printf -v "${1%_PASSWORD}_PW_GENERATED" 1
 			return 0
+		fi
+		if [ "${4:-}" = ntopng ] && ! ntopng_password_ok "$p1"; then
+			msg "Password not usable for ntopng" "ntopng's login page only accepts passwords of 5 to 128 characters, without characters beyond Latin-1 (such as emoji)." 9 72
+			continue
 		fi
 		p2=$(wt --title "$2" --passwordbox "Type the password again:" 9 64) || return 1
 		if [ "$p1" = "$p2" ]; then

@@ -1,3 +1,12 @@
+blankon-edge-monitoring (0.5.4) sinambung; urgency=medium
+
+  * ntopng: refuse passwords its login page cannot submit (fewer than 5
+    or more than 128 characters, or characters beyond Latin-1) when the
+    password is for ntopng; such a password was set but could never be
+    typed in.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 00:10:00 +0700
+
 blankon-edge-monitoring (0.5.3) sinambung; urgency=medium
 
   * When Unbound moves behind Pi-hole to free port 53, Pi-hole's upstream
