@@ -1,3 +1,11 @@
+blankon-edge-monitoring (0.5.1) sinambung; urgency=medium
+
+  * Any password is accepted again. A password Uptime Kuma's own setup
+    would call too weak is written into Kuma's database directly, with
+    Kuma's own code (Kuma is restarted for that).
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 23:00:00 +0700
+
 blankon-edge-monitoring (0.5.0) sinambung; urgency=medium
 
   * One admin account: when several of Mikhmon, Uptime Kuma, Pi-hole and
