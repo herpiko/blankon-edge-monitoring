@@ -1,3 +1,11 @@
+blankon-edge-monitoring (0.5.3) sinambung; urgency=medium
+
+  * When Unbound moves behind Pi-hole to free port 53, Pi-hole's upstream
+    DNS is always prefilled with it (an earlier answer in the same run
+    took precedence).
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 23:59:00 +0700
+
 blankon-edge-monitoring (0.5.2) sinambung; urgency=medium
 
   * Pi-hole and port 53: free the port automatically at install. Setup's

@@ -555,7 +555,7 @@ Free the port, then install Pi-hole." 15 72
 	fi
 	DNS_PORT_UNITS=${stop[*]}
 	# Pi-hole's upstream DNS is then prefilled with Unbound.
-	[ "$DNS_PORT_MOVE_UNBOUND" -eq 1 ] && UNBOUND_MODE=pihole
+	if [ "$DNS_PORT_MOVE_UNBOUND" -eq 1 ]; then UNBOUND_MODE=pihole PIHOLE_DNS=$UNBOUND_FOR_PIHOLE; fi
 	return 0
 }
 
