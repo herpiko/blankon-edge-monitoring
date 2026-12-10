@@ -1,3 +1,11 @@
+blankon-edge-monitoring (0.6.1) sinambung; urgency=medium
+
+  * Version bump above 0.6.0, which was briefly on main with the offline
+    package (that work now lives on the offline branch). No change in the
+    setup tool since 0.5.4.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 02:00:00 +0700
+
 blankon-edge-monitoring (0.5.4) sinambung; urgency=medium
 
   * ntopng: refuse passwords its login page cannot submit (fewer than 5
