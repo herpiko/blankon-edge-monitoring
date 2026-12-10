@@ -1,3 +1,9 @@
+blankon-edge-monitoring (0.6.2) sinambung; urgency=medium
+
+  * Version bump. No change in the setup tool since 0.5.4.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 02:30:00 +0700
+
 blankon-edge-monitoring (0.6.1) sinambung; urgency=medium
 
   * Version bump above 0.6.0, which was briefly on main with the offline
