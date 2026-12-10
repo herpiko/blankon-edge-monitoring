@@ -1,3 +1,15 @@
+blankon-edge-monitoring (0.4.0) sinambung; urgency=medium
+
+  * Static address: when Pi-hole's or Unbound's interface got its address
+    from DHCP, offer to set a static address (address, mask, gateway, DNS)
+    through a systemd-networkd file. Applied in a unit of its own; back to
+    DHCP when the gateway does not answer within 30 seconds.
+  * "cmd | grep -q" under pipefail could report no match when grep exits
+    before cmd has written everything; grep now reads a process
+    substitution.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 21:00:00 +0700
+
 blankon-edge-monitoring (0.3.0) sinambung; urgency=medium
 
   * New services:

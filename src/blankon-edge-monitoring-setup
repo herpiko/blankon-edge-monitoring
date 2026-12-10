@@ -53,6 +53,12 @@ CLOUDFLARED_ENV=$CONF_DIR/cloudflared.env
 
 DOCKER_MARK=$STATE_DIR/docker.managed
 
+# A static address replaces DHCP through a systemd-networkd file that sorts
+# before the image's 80-dhcp.network.
+NET_DIR=/etc/systemd/network
+NET_RESULT=/run/blankon-edge-monitoring/network.result
+SELF=$(readlink -f "$0")
+
 # The order of the lists and menus; MRTG stays last.
 SERVICES="pihole unbound kuma ntopng mikhmon fail2ban cloudflared docker mrtg"
 
@@ -90,7 +96,10 @@ box_h() {  # box_h HEIGHT: no taller than the terminal
 	max=$(( $(tput lines 2>/dev/null || echo 24) - 1 ))
 	[ "$1" -gt "$max" ] && echo "$max" || echo "$1"
 }
-text_h() { printf '%b\n' "$1" | wc -l; }  # lines of a message, \n escapes included
+text_h() {  # text_h TEXT [WIDTH]: lines of a message, \n escapes included, wrapped at WIDTH
+	if [ -n "${2:-}" ]; then printf '%b\n' "$1" | fold -s -w "$2" | wc -l
+	else printf '%b\n' "$1" | wc -l; fi
+}
 
 load_state() {
 	[ -r "$STATE" ] && . "$STATE"
@@ -226,7 +235,7 @@ join_and() {  # join_and A B C -> "A, B and C"
 	echo "$out"
 }
 pkg_listed() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
-pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'ok installed'; }
+pkg_installed() { grep -q 'ok installed' < <(dpkg-query -W -f='${Status}' "$1" 2>/dev/null); }
 
 main_ip() {
 	local ip
@@ -234,7 +243,7 @@ main_ip() {
 	echo "${ip:-$(hostname)}"
 }
 iface_ip() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}'; }
-iface_is_dhcp() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | grep -q dynamic; }
+iface_is_dhcp() { grep -q dynamic < <(ip -4 -o addr show dev "$1" scope global 2>/dev/null); }
 default_iface() { ip -4 -o route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
 
 port_busy() { [ -n "$(ss -Hltn "sport = :$1" 2>/dev/null)" ]; }
@@ -263,8 +272,34 @@ local_net() {  # the network of the default interface, e.g. 192.168.18.0/24
 	echo "$((n >> 24 & 255)).$((n >> 16 & 255)).$((n >> 8 & 255)).$((n & 255))/$len"
 }
 # Something other than systemd-resolved's local stub answers on port 53.
-dns_port_busy() { ss -Hlun 'sport = :53' 2>/dev/null | awk '{print $4}' | grep -vqE '^127\.0\.0\.5[34]:'; }
+dns_port_busy() { grep -vqE '^127\.0\.0\.5[34]:' < <(ss -Hlun 'sport = :53' 2>/dev/null | awk '{print $4}'); }
 human_users() { getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ {print $1}'; }
+
+ip2n() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (a << 24) | (b << 16) | (c << 8) | d )); }
+n2ip() { echo "$(($1 >> 24 & 255)).$(($1 >> 16 & 255)).$(($1 >> 8 & 255)).$(($1 & 255))"; }
+len2n() { echo $(( $1 ? (0xffffffff << (32 - $1)) & 0xffffffff : 0 )); }
+mask2len() {  # 255.255.255.0, /24 or 24 -> 24 (1 to 30); fails for anything else
+	local m=${1#/} len
+	if [[ $m =~ ^[0-9]+$ ]]; then
+		[ "$m" -ge 1 ] && [ "$m" -le 30 ] && { echo "$m"; return 0; }
+		return 1
+	fi
+	valid_ipv4 "$m" || return 1
+	for len in $(seq 1 30); do [ "$(len2n "$len")" = "$(ip2n "$m")" ] && { echo "$len"; return 0; }; done
+	return 1
+}
+iface_prefix() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{sub(".*/", "", $4); print $4; exit}'; }
+iface_gateway() { ip -4 route show default dev "$1" 2>/dev/null | awk '{print $3; exit}'; }
+iface_dns() { resolvectl dns "$1" 2>/dev/null | sed 's/^[^:]*: *//' | tr ' ' '\n' | grep -E '^[0-9.]+$' | xargs; }
+net_file() { echo "$NET_DIR/10-blankon-edge-$1.network"; }
+networkd_manages() {  # the interface is configured by systemd-networkd
+	systemctl is-active -q systemd-networkd.service &&
+		grep -qw configured < <(networkctl list "$1" --no-legend 2>/dev/null)
+}
+ip_in_use() {  # ip_in_use IFACE ADDRESS: another device answers (ping, or at least ARP)
+	ping -c 2 -W 1 -I "$1" "$2" >/dev/null 2>&1 && return 0
+	grep -q lladdr < <(ip neigh show "$2" dev "$1" 2>/dev/null)
+}
 
 # ---------------------------------------------------------------- questions
 # Each returns 1 when the user cancels.
@@ -305,17 +340,159 @@ ask_iface() {  # ask_iface VAR TITLE TEXT [force]: an interface with an IPv4 add
 	printf -v "$var" '%s' "$v"
 }
 
-dhcp_warning() {  # dhcp_warning IFACE SERVICE: a DNS server's address must stay
-	iface_is_dhcp "$1" || return 0
-	msg "$2: fixed address needed" \
-"$1 got $(iface_ip "$1") from DHCP.
+fixed_address() {  # fixed_address IFACE SERVICE: a DNS server's address must not change
+	local ifc=$1 cur
+	iface_is_dhcp "$ifc" || return 0
+	cur=$(iface_ip "$ifc")
+	if ! networkd_manages "$ifc"; then
+		msg "$2: fixed address needed" \
+"$ifc got $cur from DHCP.
 
 Devices will use this address as their DNS server, so it must not change. Reserve it in your router's DHCP settings (or give this machine a static address) before pointing devices at $2." 14 72
+		return 0
+	fi
+	wt --title "$2: fixed address needed" --yes-button "Set static" --no-button "Keep DHCP" --yesno \
+"$ifc got $cur from DHCP.
+
+Devices will use this address as their DNS server, so it must not change.
+
+Set a static address on this machine now? Or keep DHCP and reserve $cur for this machine in your router's DHCP settings." 13 72 || return 0
+	ask_static_ip "$ifc" || true
+}
+
+ask_static_ip() {  # ask_static_ip IFACE: address, mask, gateway and DNS, then apply them
+	local ifc=$1 old ip mask len gw dns d ok n m net conns text rc
+	old=$(iface_ip "$ifc")
+	ip=$old
+	mask=$(n2ip "$(len2n "$(iface_prefix "$ifc")")")
+	gw=$(iface_gateway "$ifc")
+	dns=$(iface_dns "$ifc")
+	dns=${dns:-$gw}
+	while :; do
+		while :; do
+			ip=$(wt --title "Static address: $ifc" --inputbox \
+"IPv4 address of this machine.
+
+DHCP gave it $old. Keep that, or pick an address outside the range your router's DHCP hands out, so no other device gets it." 11 72 "$ip") || return 1
+			valid_ipv4 "$ip" && break
+			msg "Invalid address" "\"$ip\" is not an IPv4 address, e.g. 192.168.1.10" 8 72
+		done
+		while :; do
+			mask=$(wt --title "Static address: $ifc" --inputbox "Subnet mask, e.g. 255.255.255.0 (or /24)." 8 72 "$mask") || return 1
+			len=$(mask2len "$mask") && break
+			msg "Invalid mask" "\"$mask\" is not a subnet mask. Examples: 255.255.255.0, 255.255.0.0, /24" 8 72
+		done
+		while :; do
+			gw=$(wt --title "Static address: $ifc" --inputbox "Gateway (your router's address)." 8 72 "$gw") || return 1
+			valid_ipv4 "$gw" && break
+			msg "Invalid address" "\"$gw\" is not an IPv4 address, e.g. 192.168.1.1" 8 72
+		done
+		while :; do
+			dns=$(wt --title "Static address: $ifc" --inputbox \
+"DNS servers this machine itself uses, separated by spaces.
+
+DHCP gave it: $(iface_dns "$ifc" | sed 's/^$/none/'). Other choices: your router, 1.1.1.1, 8.8.8.8." 11 72 "$dns") || return 1
+			ok=1
+			[ -n "$dns" ] || ok=0
+			for d in $dns; do valid_ipv4 "$d" || ok=0; done
+			[ "$ok" -eq 1 ] && { dns=$(echo $dns); break; }
+			msg "Invalid address" "\"$dns\" is not a list of IPv4 addresses, e.g. 1.1.1.1 or 192.168.1.1 1.1.1.1" 8 72
+		done
+
+		n=$(ip2n "$ip") m=$(len2n "$len")
+		net=$(( n & m ))
+		if [ "$n" -eq "$net" ] || [ "$n" -eq $(( net | (~m & 0xffffffff) )) ]; then
+			msg "Invalid address" "$ip is the network or broadcast address of $(n2ip "$net")/$len; a machine cannot use it." 8 72
+			continue
+		fi
+		if [ $(( $(ip2n "$gw") & m )) -ne "$net" ] || [ "$gw" = "$ip" ]; then
+			msg "Invalid gateway" "The gateway must be another address in $(n2ip "$net")/$len (mask $(n2ip "$m")); $gw is not." 8 72
+			continue
+		fi
+		if [ "$ip" != "$old" ] && ip_in_use "$ifc" "$ip"; then
+			msg "Address in use" "Another device on the network already uses $ip. Pick another address." 8 72
+			continue
+		fi
+
+		text="$ifc will get a static address:
+
+  Address   $ip
+  Mask      $(n2ip "$m") (/$len)
+  Gateway   $gw
+  DNS       ${dns// /, }
+
+If $gw does not answer from the new address within 30 seconds, $ifc goes back to DHCP."
+		conns=$(ss -Htn state established "( src $old )" 2>/dev/null | wc -l)
+		if [ "$ip" != "$old" ] && [ "$conns" -gt 0 ]; then
+			text+="
+
+Connections to $old will be cut, an SSH session to it too. Connect again to $ip and run this setup again."
+		fi
+		wt --title "Static address: $ifc" --yes-button "Apply" --no-button "Edit" --yesno "$text" "$(box_h $(( $(text_h "$text" 72) + 6 )))" 76
+		rc=$?
+		case $rc in
+			0) break ;;
+			1) continue ;;
+			*) return 1 ;;
+		esac
+	done
+	apply_static_ip "$ifc" "$ip" "$len" "$gw" "$dns"
+}
+
+apply_static_ip() {  # apply_static_ip IFACE ADDRESS PREFIX GATEWAY DNS
+	local ifc=$1 f r i
+	f=$(net_file "$ifc")
+	[ -e "$f" ] && cp -p "$f" "$f.prev"
+	cat > "$f.new" <<EOF
+# Written by blankon-edge-monitoring-setup: a static address for $ifc.
+# To go back to DHCP, delete this file and run: networkctl reload && networkctl reconfigure $ifc
+[Match]
+Name=$ifc
+
+[Network]
+Address=$2/$3
+Gateway=$4
+$(for d in $5; do echo "DNS=$d"; done)
+DHCP=ipv6
+EOF
+	mv "$f.new" "$f"
+	install -d -m 755 "$(dirname "$NET_RESULT")"
+	rm -f "$NET_RESULT"
+	echo "=== $(date '+%F %T') static address $2/$3 gateway $4 dns $5 on $ifc" >>"$LOG"
+	# A unit of its own, so the change completes (or is undone) even when
+	# it cuts the SSH session this setup runs in.
+	systemd-run --quiet --collect --unit="blankon-edge-network-$ifc-$$" \
+		"$SELF" --apply-network "$ifc" "$2" "$4" >>"$LOG" 2>&1 || {
+		rm -f "$f"; [ -e "$f.prev" ] && mv "$f.prev" "$f"
+		msg "Static address" "Could not start the change; see $LOG." 8 72
+		return 1
+	}
+	wt --title "Static address: $ifc" --infobox "Setting $2 on $ifc..." 7 60
+	r=""
+	for i in $(seq 60); do  # apply_network gives up after 30 seconds
+		sleep 1
+		r=$(cat "$NET_RESULT" 2>/dev/null) || true
+		case $r in ok|reverted) break ;; esac
+	done
+	case $r in
+		ok)
+			msg "Static address set" "$ifc now has the static address $2/$3, gateway $4.
+
+The file is $f." 9 76
+			;;
+		reverted)
+			msg "Static address not set" "$4 did not answer from $2/$3, so $ifc went back to DHCP ($(iface_ip "$ifc")). Check the address, mask and gateway." 9 76
+			return 1
+			;;
+		*)
+			msg "Static address" "The change is still running; check later with: networkctl status $ifc" 8 72
+			;;
+	esac
 }
 
 ask_pihole_iface() {  # [force]: also ask when there is only one interface
 	ask_iface PIHOLE_IFACE "Pi-hole: network interface" "Pi-hole answers DNS queries arriving on this interface." "${1:-}" || return 1
-	dhcp_warning "$PIHOLE_IFACE" Pi-hole
+	fixed_address "$PIHOLE_IFACE" Pi-hole
 }
 
 unbound_for_pihole() {  # Unbound is (or is being) installed to serve Pi-hole
@@ -378,7 +555,7 @@ How will it be used?" 15 76 2 \
 		return 1
 	fi
 	ask_iface UNBOUND_IFACE "Unbound: network interface" "Unbound answers DNS queries arriving on this interface." || return 1
-	dhcp_warning "$UNBOUND_IFACE" Unbound
+	fixed_address "$UNBOUND_IFACE" Unbound
 }
 
 ask_ntopng_ifaces() {
@@ -1055,7 +1232,7 @@ add_apt_source() {  # add_apt_source LIST KEYRING KEYFILE LINE...: a signed repo
 
 # ---- Unbound
 
-pihole_uses_unbound() { ftl_get dns.upstreams | grep -qF "$UNBOUND_FOR_PIHOLE"; }
+pihole_uses_unbound() { grep -qF "$UNBOUND_FOR_PIHOLE" < <(ftl_get dns.upstreams); }
 
 unbound_write_conf() {
 	install -d -m 755 "$(dirname "$UNBOUND_CONF")"
@@ -1104,9 +1281,9 @@ EOF
 }
 
 dns_probe() {  # dns_probe ADDRESS PORT: an A query for example.com gets a NOERROR answer
-	timeout 4 bash -c 'exec 3<>"/dev/udp/$1/$2"
+	grep -q '42 42 81 80' < <(timeout 4 bash -c 'exec 3<>"/dev/udp/$1/$2"
 		printf "\x42\x42\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01" >&3
-		head -c 4 <&3' _ "$1" "$2" 2>/dev/null | od -An -tx1 | grep -q '42 42 81 80'
+		head -c 4 <&3' _ "$1" "$2" 2>/dev/null | od -An -tx1)
 }
 
 unbound_wait() {
@@ -1295,8 +1472,8 @@ cloudflared_start() {  # (re)start and wait until Cloudflare registers a connect
 	systemctl enable blankon-cloudflared.service
 	systemctl restart blankon-cloudflared.service
 	for ((i = 0; i < 45; i++)); do
-		journalctl -u blankon-cloudflared.service --since "$since" -o cat 2>/dev/null \
-			| grep -q 'Registered tunnel connection' && return 0
+		grep -q 'Registered tunnel connection' \
+			< <(journalctl -u blankon-cloudflared.service --since "$since" -o cat 2>/dev/null) && return 0
 		sleep 1
 	done
 	echo "cloudflared did not connect to Cloudflare"
@@ -1625,7 +1802,7 @@ screen_change_unbound() {
 						continue
 					fi
 					ask_iface UNBOUND_IFACE "Unbound: network interface" "Unbound answers DNS queries arriving on this interface." force || continue
-					dhcp_warning "$UNBOUND_IFACE" Unbound
+					fixed_address "$UNBOUND_IFACE" Unbound
 				fi
 				[ "$mode" = "$old_mode" ] && [ "$UNBOUND_IFACE" = "$old_if" ] && continue
 				UNBOUND_MODE=$mode
@@ -1984,11 +2161,43 @@ main_menu() {
 	done
 }
 
+# Run by apply_static_ip in a unit of its own: switch IFACE to its new
+# .network file, then keep it only if the gateway answers (ping, or at least
+# ARP) from the new address within 30 seconds; otherwise restore what was
+# there before.
+apply_network() {  # apply_network IFACE ADDRESS GATEWAY
+	local ifc=$1 ip=$2 gw=$3 f end flushed=""
+	f=$(net_file "$ifc")
+	exec >>"$LOG" 2>&1
+	networkctl reload
+	networkctl reconfigure "$ifc"
+	end=$((SECONDS + 30))
+	while [ "$SECONDS" -lt "$end" ]; do
+		sleep 1
+		grep -qF " $ip/" < <(ip -4 -o addr show dev "$ifc") || continue
+		if [ -z "$flushed" ]; then ip neigh flush to "$gw" dev "$ifc" || true; flushed=1; fi
+		ping -c 1 -W 1 -I "$ifc" "$gw" >/dev/null 2>&1 || true
+		if grep -q lladdr < <(ip neigh show "$gw" dev "$ifc"); then
+			rm -f "$f.prev"
+			echo "=== $ifc: $ip reaches $gw"
+			echo ok > "$NET_RESULT"
+			return 0
+		fi
+	done
+	echo "=== $ifc: $gw does not answer from $ip; restoring the previous settings"
+	rm -f "$f"
+	[ -e "$f.prev" ] && mv "$f.prev" "$f"
+	networkctl reload
+	networkctl reconfigure "$ifc"
+	echo reverted > "$NET_RESULT"
+}
+
 # ---------------------------------------------------------------- main
 
 case ${1:-} in
 	-h|--help) usage; exit 0 ;;
 	--status) load_state; status_text; exit 0 ;;
+	--apply-network) shift; apply_network "$@"; exit ;;
 	"") ;;
 	*) usage >&2; exit 2 ;;
 esac

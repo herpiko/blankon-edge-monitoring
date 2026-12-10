@@ -19,14 +19,14 @@ Nothing is bundled in the image: each service is downloaded when it is installed
 ## Use
 
 ```sh
-sudo apt install ./build/blankon-edge-monitoring_0.3.0_all.deb
+sudo apt install ./build/blankon-edge-monitoring_0.4.0_all.deb
 sudo blankon-edge-monitoring-setup
 blankon-edge-monitoring-setup --status   # plain-text status, no root needed
 ```
 
 **First run.** Pick the services to install (Pi-hole, Uptime Kuma, Mikhmon and MRTG are checked at first), then answer the questions:
-- **Pi-hole:** the interface (if there are several), the upstream DNS, the web port and the admin password. Leave the password empty to get a random one. If the address came from DHCP, the tool warns you to reserve it. The upstream DNS is prefilled with 1.1.1.1, or with Unbound (`127.0.0.1#5335`) when Unbound is installed or chosen too.
-- **Unbound:** with Pi-hole (installed or chosen), nothing: it listens on `127.0.0.1#5335` and Pi-hole uses it. It is installed before Pi-hole. Without Pi-hole, either the same, for a Pi-hole installed later, or as the network's DNS server on port 53 of a chosen interface (queries allowed from private networks).
+- **Pi-hole:** the interface (if there are several), the upstream DNS, the web port and the admin password. Leave the password empty to get a random one. If the interface got its address from DHCP, the tool offers to set a static one (see below). The upstream DNS is prefilled with 1.1.1.1, or with Unbound (`127.0.0.1#5335`) when Unbound is installed or chosen too.
+- **Unbound:** with Pi-hole (installed or chosen), nothing: it listens on `127.0.0.1#5335` and Pi-hole uses it. It is installed before Pi-hole. Without Pi-hole, either the same, for a Pi-hole installed later, or as the network's DNS server on port 53 of a chosen interface (queries allowed from private networks); if that interface got its address from DHCP, setup offers a static one too.
 - **Uptime Kuma:** its port.
 - **ntopng:** its port and the interfaces to watch. Log in as admin / admin; ntopng asks for a new password at once.
 - **Mikhmon:** its port and its admin account (empty password = random one). Optionally a MikroTik router: name, address (`IP` or `IP:PORT`, API port 8728 by default), RouterOS user and password, hotspot name and hotspot DNS name. Setup tests whether the router's API port answers and warns if not. More routers can be added in Mikhmon's web interface.
@@ -53,6 +53,22 @@ An overview follows. The installation then runs behind a progress bar, and the a
 - **Uninstall services:** some or all of them. Uptime Kuma, ntopng, Mikhmon, Docker and MRTG ask whether to delete their data too. Removing Unbound while Pi-hole uses it switches Pi-hole to 1.1.1.1. fail2ban, Unbound and Docker that were installed before this tool are left in place. Kept Mikhmon settings (admin, routers, logos) are offered again on reinstall. Pi-hole's own uninstaller always removes everything.
 
 Pi-hole v6 serves its interface only under `/admin/`. Setup puts a redirect at `/` (and turns on `webserver.serve_all`), so `http://IP/` opens the admin page.
+
+## Static address
+
+A DNS server's address must not change. When the interface chosen for Pi-hole, or for Unbound as the network's DNS server, got its address from DHCP, setup offers **Set static** or **Keep DHCP**. With Keep DHCP, reserve the address in the router.
+
+- **Questions:** the address, the subnet mask (`255.255.255.0` or `/24`), the gateway, and the DNS servers the machine itself uses. Each is prefilled with what DHCP gave.
+- **Checks:**
+  - The gateway is in the subnet.
+  - The address is not the subnet's network or broadcast address.
+  - For a new address, no other device answers on it (ping or ARP).
+- **Applying:**
+  - Setup writes `/etc/systemd/network/10-blankon-edge-IFACE.network`, which systemd-networkd uses instead of the image's `80-dhcp.network`.
+  - The switch runs in a unit of its own (`systemd-run`), so it completes even when it cuts the SSH session setup runs in. The confirmation screen warns when that will happen.
+- **Undo:** if the gateway does not answer from the new address within 30 seconds, setup removes the file and the interface goes back to DHCP.
+- **Back to DHCP by hand:** delete the file, then run `networkctl reload && networkctl reconfigure IFACE`.
+- **Other network managers:** where systemd-networkd does not manage the interface, setup only warns, as before.
 
 ## Files and state
 
