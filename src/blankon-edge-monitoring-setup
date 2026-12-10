@@ -3,7 +3,9 @@
 # Kuma, ntopng, Mikhmon, fail2ban, cloudflared, Docker and MRTG as plain
 # systemd services, from a whiptail interface. Everything is downloaded at
 # install time: from the BlankOn archive where it is there, otherwise from
-# the project itself.
+# the project itself. With the bundle of blankon-edge-monitoring-offline in
+# $OFFLINE_DIR, everything comes from there instead and nothing is
+# downloaded.
 #
 # First run: choose services, answer a few questions, install.
 # Later runs: show status, install the rest, enable/disable, or uninstall.
@@ -22,6 +24,9 @@ LOG=/var/log/blankon-edge-monitoring-setup.log
 SHARE=/usr/share/blankon-edge-monitoring
 
 PIHOLE_INSTALLER_URL=https://install.pi-hole.net
+
+# blankon-edge-monitoring-offline's bundle (see offline/fetch-bundle.sh).
+OFFLINE_DIR=$SHARE/offline
 PIHOLE_UNINSTALLER="/etc/.pihole/automated install/uninstall.sh"
 
 KUMA_DIR=/opt/uptime-kuma
@@ -248,6 +253,9 @@ join_and() {  # join_and A B C -> "A, B and C"
 	echo "$out"
 }
 pkg_listed() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+offline() { [ -f "$OFFLINE_DIR/VERSIONS" ]; }
+offline_version() { sed -n "s/^$1=//p" "$OFFLINE_DIR/VERSIONS"; }
+
 pkg_installed() { grep -q 'ok installed' < <(dpkg-query -W -f='${Status}' "$1" 2>/dev/null); }
 
 main_ip() {
@@ -994,6 +1002,22 @@ wait_http() {  # wait_http UNIT PORT SECONDS: the service answers and stays up
 # Pi-hole v6 serves its interface only under /admin/ and answers "/" with
 # a 404 page; put a redirect there unless something else already is.
 PIHOLE_REDIRECT_MARK="blankon-edge-monitoring: redirect to /admin/"
+# Pi-hole's blocklist builder (gravity.sh) first waits up to 120 seconds for
+# raw.githubusercontent.com or github.com to resolve, then gives up, even
+# when every list is a local file. Offline, they resolve to 127.0.0.1 while
+# the installer runs. Its repositories then point back at GitHub, for
+# "pihole -up" once the machine is online.
+OFFLINE_HOSTS_MARK="# blankon-edge-monitoring-setup: offline Pi-hole install"
+pihole_install_offline() {
+	local rc=0
+	echo "127.0.0.1 raw.githubusercontent.com github.com $OFFLINE_HOSTS_MARK" >> /etc/hosts
+	bash "$JOB_TMP/basic-install.sh" --unattended </dev/null || rc=$?
+	sed -i "/$OFFLINE_HOSTS_MARK\$/d" /etc/hosts
+	[ "$rc" -eq 0 ] || return "$rc"
+	git -C /etc/.pihole remote set-url origin https://github.com/pi-hole/pi-hole.git
+	git -C /var/www/html/admin remote set-url origin https://github.com/pi-hole/web.git
+}
+
 pihole_root_redirect() {
 	local root f
 	root=$(ftl_get webserver.paths.webroot)
@@ -1013,8 +1037,13 @@ EOF
 toml_list() { local d out=""; for d; do out+="${out:+, }\"$d\""; done; echo "[ $out ]"; }
 
 install_pihole() {
-	progress 2 "Pi-hole: downloading the installer"
-	curl -fsSL "$PIHOLE_INSTALLER_URL" -o "$JOB_TMP/basic-install.sh"
+	if offline; then
+		# Patched to clone and copy from the bundle (fetch-bundle.sh).
+		cp "$OFFLINE_DIR/pihole/basic-install.sh" "$JOB_TMP/basic-install.sh"
+	else
+		progress 2 "Pi-hole: downloading the installer"
+		curl -fsSL "$PIHOLE_INSTALLER_URL" -o "$JOB_TMP/basic-install.sh"
+	fi
 
 	# A pihole.toml already in place makes the official installer skip its
 	# own dialogs (--unattended); FTL fills in every other default.
@@ -1034,7 +1063,7 @@ EOF
 	save_state
 
 	progress 8 "Pi-hole: installing Pi-hole and its blocklists (a few minutes)"
-	bash "$JOB_TMP/basic-install.sh" --unattended </dev/null
+	if offline; then pihole_install_offline; else bash "$JOB_TMP/basic-install.sh" --unattended </dev/null; fi
 
 	pihole_root_redirect
 
@@ -1061,10 +1090,8 @@ uninstall_pihole() {
 
 # ---- Uptime Kuma
 
-install_kuma() {
-	progress 2 "Uptime Kuma: installing Node.js"
-	apt_install kuma
-
+kuma_download() {  # kuma_download DIR: the latest release, its modules and web interface
+	local dir=$1
 	# npm is only needed once, to fetch the modules. Debian's npm package
 	# drags in ~300 node-* packages; npm's own release tarball bundles its
 	# dependencies, so run it from the job's temporary directory instead.
@@ -1085,7 +1112,6 @@ install_kuma() {
 	echo "Uptime Kuma version: $KUMA_VERSION"
 
 	progress 30 "Uptime Kuma $KUMA_VERSION: downloading"
-	local dir=$KUMA_DIR.new
 	rm -rf "$dir"
 	install -d -m 755 "$dir"
 	curl -fsSL "https://github.com/$KUMA_REPO/archive/refs/tags/$KUMA_VERSION.tar.gz" \
@@ -1097,6 +1123,22 @@ install_kuma() {
 	progress 85 "Uptime Kuma $KUMA_VERSION: downloading the web interface"
 	(cd "$dir" && node extra/download-dist.js)
 	[ -f "$dir/dist/index.html" ] || { echo "dist/ is missing"; return 1; }
+}
+
+install_kuma() {
+	progress 2 "Uptime Kuma: installing Node.js"
+	apt_install kuma
+
+	local dir=$KUMA_DIR.new
+	if offline; then
+		KUMA_VERSION=$(offline_version uptime_kuma)
+		progress 30 "Uptime Kuma $KUMA_VERSION: unpacking"
+		rm -rf "$dir"
+		install -d -m 755 "$dir"
+		tar -xzf "$OFFLINE_DIR/uptime-kuma.tar.gz" -C "$dir"
+	else
+		kuma_download "$dir"
+	fi
 	rm -rf "$KUMA_DIR"
 	mv "$dir" "$KUMA_DIR"
 
@@ -1335,15 +1377,21 @@ install_mikhmon() {
 	progress 2 "Mikhmon: installing PHP and lighttpd"
 	apt_install mikhmon
 
-	progress 40 "Mikhmon: downloading"
 	local sha dir=$MIKHMON_DIR.new
-	sha=$(curl -fsSL "https://api.github.com/repos/$MIKHMON_REPO/commits/master" \
-		| sed -n 's/^  "sha": "\([0-9a-f]*\)".*/\1/p' | head -n1) || true
-	[ -n "$sha" ] || sha=master
-	echo "Mikhmon: $MIKHMON_REPO $sha"
 	rm -rf "$dir"
 	install -d -m 755 "$dir"
-	curl -fsSL "https://github.com/$MIKHMON_REPO/archive/$sha.tar.gz" | tar -xz -C "$dir" --strip-components=1
+	if offline; then
+		progress 40 "Mikhmon: unpacking"
+		sha=$(offline_version mikhmon)
+		tar -xzf "$OFFLINE_DIR/mikhmon.tar.gz" -C "$dir" --strip-components=1
+	else
+		progress 40 "Mikhmon: downloading"
+		sha=$(curl -fsSL "https://api.github.com/repos/$MIKHMON_REPO/commits/master" \
+			| sed -n 's/^  "sha": "\([0-9a-f]*\)".*/\1/p' | head -n1) || true
+		[ -n "$sha" ] || sha=master
+		curl -fsSL "https://github.com/$MIKHMON_REPO/archive/$sha.tar.gz" | tar -xz -C "$dir" --strip-components=1
+	fi
+	echo "Mikhmon: $MIKHMON_REPO $sha"
 	[ -f "$dir/admin.php" ] || { echo "admin.php is missing"; return 1; }
 	rm -f "$dir/docker-compose.yml" "$dir/nginx.conf" "$dir/_config.yml"
 
@@ -1533,11 +1581,17 @@ install_ntopng() {
 	[ -n "$path" ] || { echo "ntop publishes no packages for $(dpkg --print-architecture)"; return 1; }
 	dist=${path% *} arch=${path#* }
 	progress 2 "ntopng: adding ntop's package repository"
-	# ntop's own repository package detects the distribution with
-	# lsb_release, which does not know BlankOn; take only its key.
-	curl -fsSL "$NTOP_REPO/$dist/all/apt-ntop-stable.deb" -o "$JOB_TMP/apt-ntop.deb"
-	dpkg-deb -x "$JOB_TMP/apt-ntop.deb" "$JOB_TMP/apt-ntop"
-	add_apt_source "$NTOP_LIST" "$NTOP_KEYRING" "$JOB_TMP/apt-ntop/usr/share/keyrings/ntop-archive-keyring.gpg" \
+	local key=$OFFLINE_DIR/keys/ntop.gpg
+	if ! offline; then
+		# ntop's own repository package detects the distribution with
+		# lsb_release, which does not know BlankOn; take only its key.
+		curl -fsSL "$NTOP_REPO/$dist/all/apt-ntop-stable.deb" -o "$JOB_TMP/apt-ntop.deb"
+		dpkg-deb -x "$JOB_TMP/apt-ntop.deb" "$JOB_TMP/apt-ntop"
+		key=$JOB_TMP/apt-ntop/usr/share/keyrings/ntop-archive-keyring.gpg
+	fi
+	# Offline, apt reads only the bundle; the repository serves updates
+	# once the machine is online.
+	add_apt_source "$NTOP_LIST" "$NTOP_KEYRING" "$key" \
 		"deb [signed-by=$NTOP_KEYRING] $NTOP_REPO/$dist/ $arch/" \
 		"deb [signed-by=$NTOP_KEYRING] $NTOP_REPO/$dist/ all/"
 	progress 8 "ntopng: installing ntopng and Redis (a few minutes)"
@@ -1690,8 +1744,12 @@ cloudflared_start() {  # (re)start and wait until Cloudflare registers a connect
 
 install_cloudflared() {
 	progress 2 "cloudflared: adding Cloudflare's package repository"
-	curl -fsSL "$CF_REPO/cloudflare-main.gpg" -o "$JOB_TMP/cloudflare.gpg"
-	add_apt_source "$CF_LIST" "$CF_KEYRING" "$JOB_TMP/cloudflare.gpg" \
+	local key=$OFFLINE_DIR/keys/cloudflare.gpg
+	if ! offline; then
+		key=$JOB_TMP/cloudflare.gpg
+		curl -fsSL "$CF_REPO/cloudflare-main.gpg" -o "$key"
+	fi
+	add_apt_source "$CF_LIST" "$CF_KEYRING" "$key" \
 		"deb [signed-by=$CF_KEYRING] $CF_REPO/cloudflared any main"
 	progress 10 "cloudflared: installing"
 	apt_install cloudflared
@@ -2265,7 +2323,11 @@ screen_install() {
 	pkg_listed cloudflared "$chosen" && repos+=("Cloudflare's")
 	[ ${#repos[@]} -eq 1 ] && src+=("${repos[0]} repository")
 	[ ${#repos[@]} -eq 2 ] && src+=("${repos[0]} and ${repos[1]} repositories")
-	text+="\n\nThis downloads from $(join_and "${src[@]}")."
+	if offline; then
+		text+="\n\nEverything comes from this machine (blankon-edge-monitoring-offline); nothing is downloaded."
+	else
+		text+="\n\nThis downloads from $(join_and "${src[@]}")."
+	fi
 	[ ${#repos[@]} -eq 1 ] && text+=" That repository stays configured, so apt keeps its packages up to date."
 	[ ${#repos[@]} -eq 2 ] && text+=" Those repositories stay configured, so apt keeps their packages up to date."
 	text+="\n\nInstall now?"
@@ -2464,6 +2526,13 @@ if [ "$(id -u)" -ne 0 ]; then
 	exit 1
 fi
 [ -t 0 ] && [ -t 1 ] || { echo "blankon-edge-monitoring-setup: needs a terminal" >&2; exit 1; }
+
+# Offline, every apt run (Pi-hole's installer's too) reads the bundle only.
+if offline; then
+	export APT_CONFIG=$OFFLINE_DIR/apt.conf
+	install -d /var/lib/blankon-edge-monitoring/apt-lists/partial
+	BACKTITLE="$BACKTITLE (offline)"
+fi
 
 main_menu
 clear

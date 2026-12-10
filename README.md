@@ -19,7 +19,7 @@ Nothing is bundled in the image: each service is downloaded when it is installed
 ## Use
 
 ```sh
-sudo apt install ./build/blankon-edge-monitoring_0.5.4_all.deb
+sudo apt install ./build/blankon-edge-monitoring_0.6.0_all.deb
 sudo blankon-edge-monitoring-setup
 blankon-edge-monitoring-setup --status   # plain-text status, no root needed
 ```
@@ -82,10 +82,27 @@ A DNS server's address must not change. When the interface chosen for Pi-hole, o
 - **The stock `lighttpd.service`** is disabled when this tool installs lighttpd. It would otherwise take port 80, which Pi-hole may want.
 - **Removing the package** (`apt remove`) stops and disables the units it ships. Purging it also deletes `/etc/blankon-edge-monitoring` and the state file. Service data and Pi-hole stay; uninstall them from the TUI first.
 
+## Offline package
+
+`blankon-edge-monitoring-offline` (amd64) is the same tool with everything it installs bundled. Setup then downloads nothing, needs no network and runs faster. The package is much bigger. It conflicts with, replaces and provides `blankon-edge-monitoring`. The bundle sits in `/usr/share/blankon-edge-monitoring/offline/`; setup switches to offline mode when that folder holds a bundle (the menu title then says "(offline)").
+
+What the bundle holds and how setup uses it:
+
+- **`repo/`:** a local apt repository with every service's packages and their whole dependency closure, including ntopng (from ntop's repository), cloudflared (from Cloudflare's) and Pi-hole's dependencies. Setup runs apt with `APT_CONFIG=/usr/share/blankon-edge-monitoring/offline/apt.conf`, which reads this repository only; Pi-hole's installer inherits that.
+- **`pihole/`:** Pi-hole's installer, patched at build time to clone Pi-hole's core and web repositories from bare copies in the bundle and to take FTL, its MAC vendor database and the default blocklist (StevenBlack's hosts list) from the bundle. During the install, `raw.githubusercontent.com` and `github.com` resolve to 127.0.0.1 through a temporary `/etc/hosts` line, because Pi-hole's blocklist builder waits for them otherwise. Afterwards the repositories point back at GitHub, for `pihole -up` once online. The blocklist stays the bundled file; add online lists in Pi-hole's web interface.
+- **`uptime-kuma.tar.gz`:** `/opt/uptime-kuma` ready built: the release, its Node.js modules (built against the archive's Node.js) and its web interface.
+- **`mikhmon.tar.gz`:** Mikhmon's source.
+- **`keys/`:** ntop's and Cloudflare's repository keys. ntopng and cloudflared get their repositories added as online, so they update once the machine has network.
+- **`VERSIONS`:** what was bundled.
+
 ## Build
 
 ```sh
-./build.sh          # runs dpkg-buildpackage in a BlankOn container, result in build/
+./build.sh                     # blankon-edge-monitoring, in a BlankOn container, result in build/
+./build-offline.sh             # blankon-edge-monitoring-offline (amd64), result in build/
+./build-offline.sh --refresh   # the same, fetching the bundle again
 ```
+
+`build-offline.sh` runs `offline/fetch-bundle.sh` in the container (with network) to fill `build/offline-bundle/`, kept between builds, then builds with `debian-offline/` in place of `debian/`. The fetch takes the newest Pi-hole, FTL, Uptime Kuma and Mikhmon, and the archive's and ntop's current packages. It stops if Pi-hole's installer no longer contains an address it patches.
 
 The package is `Architecture: all` and native (`3.0 (native)`). The units are shipped, but debhelper is told not to enable or start them; only the setup tool does that.

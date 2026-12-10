@@ -1,0 +1,41 @@
+Source: blankon-edge-monitoring-offline
+Section: admin
+Priority: optional
+Maintainer: BlankOn Developers <blankon-dev@googlegroups.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: blankon-edge-monitoring-offline
+Architecture: amd64
+Depends: ${misc:Depends},
+         bash,
+         ca-certificates,
+         curl,
+         iproute2,
+         passwd,
+         systemd,
+         tar,
+         whiptail
+Conflicts: blankon-edge-monitoring
+Replaces: blankon-edge-monitoring
+Provides: blankon-edge-monitoring
+Description: monitoring and network services for BlankOn Edge, installed offline
+ Provides blankon-edge-monitoring-setup, a text interface that installs
+ and manages these services directly under systemd:
+ .
+  * Pi-hole: network-wide DNS ad blocker with a web interface
+  * Unbound: private recursive DNS resolver, alone or behind Pi-hole
+  * Uptime Kuma: uptime monitor for hosts and web services
+  * ntopng: network traffic analysis (Community edition)
+  * Mikhmon: MikroTik hotspot monitor
+  * fail2ban: bans addresses that guess SSH passwords
+  * cloudflared: Cloudflare Tunnel for remote access
+  * Docker: Docker Engine, CLI and Compose
+  * MRTG: traffic, load and memory graphs from SNMP
+ .
+ This package carries everything the services need: their packages with
+ all dependencies as a local repository, Pi-hole with its blocklist,
+ Uptime Kuma ready built, and Mikhmon. Setup installs from it and downloads
+ nothing, so it needs no network and runs fast. Use blankon-edge-monitoring
+ instead for a small package that downloads at install time.

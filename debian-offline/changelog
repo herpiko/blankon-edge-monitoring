@@ -1,0 +1,10 @@
+blankon-edge-monitoring-offline (0.6.0) sinambung; urgency=medium
+
+  * New package blankon-edge-monitoring-offline (debian-offline/,
+    build-offline.sh): every service bundled, so setup installs with no
+    network. Setup uses the bundle in
+    /usr/share/blankon-edge-monitoring/offline when it is there: apt reads
+    only its local repository, Pi-hole's installer is patched to take its
+    repositories, FTL and blocklist from it, Uptime Kuma comes ready built.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 01:00:00 +0700
