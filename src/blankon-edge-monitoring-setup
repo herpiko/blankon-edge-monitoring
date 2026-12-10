@@ -10,6 +10,9 @@
 # State variables are read and written by name, through $STATE_VARS.
 # shellcheck disable=SC2034
 set -u -o pipefail
+# Pi-hole installs pihole into /usr/local/bin, which BlankOn's sudo
+# secure_path leaves out.
+export PATH=/usr/local/sbin:/usr/local/bin:$PATH
 
 BACKTITLE="BlankOn Edge services"
 CONF_DIR=/etc/blankon-edge-monitoring
@@ -59,8 +62,9 @@ NET_DIR=/etc/systemd/network
 NET_RESULT=/run/blankon-edge-monitoring/network.result
 SELF=$(readlink -f "$0")
 
-# The order of the lists and menus; MRTG stays last.
-SERVICES="pihole unbound kuma ntopng mikhmon fail2ban cloudflared docker mrtg"
+# The order of the lists, menus and questions: the four checked at first in
+# the installer, then the extras; MRTG stays last.
+SERVICES="mikhmon kuma pihole ntopng unbound fail2ban cloudflared docker mrtg"
 
 # Saved between runs in $STATE. OURS_PKGS: archive packages this tool
 # installed (only those are ever removed again).
@@ -76,6 +80,14 @@ PIHOLE_DNS="" PIHOLE_PASSWORD="" PIHOLE_PW_GENERATED=0 DELETE_DATA=0
 MIKHMON_ADMIN="" MIKHMON_PASSWORD="" MIKHMON_PW_GENERATED=0 MIKHMON_REUSE=0
 ROUTER_NAME="" ROUTER_ADDR="" ROUTER_USER="" ROUTER_PASSWORD="" ROUTER_HOTSPOT="" ROUTER_DNSNAME=""
 CF_TOKEN="" CHOSEN=""
+# The web interfaces' accounts: one shared account (ACCOUNT_SHARED=1, asked
+# once in ask_account) or one per service.
+ACCOUNT_SHARED=0 ADMIN_USER="" ADMIN_PASSWORD="" ADMIN_PW_GENERATED=0
+KUMA_USER="" KUMA_PASSWORD="" KUMA_PW_GENERATED=0
+NTOPNG_USER="" NTOPNG_PASSWORD="" NTOPNG_PW_GENERATED=0
+ACCOUNT_SERVICES="mikhmon kuma pihole ntopng"  # services with a login
+USER_RE='^[a-z][a-z0-9._-]{0,31}$'  # ntopng lowercases user names
+USER_HINT="Use 1-32 lowercase letters, digits, dots, dashes or underscores, starting with a letter."
 
 # ---------------------------------------------------------------- helpers
 
@@ -259,6 +271,19 @@ free_port() {  # free_port PREFERRED FALLBACK...: first port nobody listens on
 	echo "$1"
 }
 random_string() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-12}"; }
+# Uptime Kuma refuses "too weak" passwords: fewer than 8 characters or fewer
+# than two kinds (lowercase, uppercase, digits, others). The same rule holds
+# for every service here.
+password_ok() {
+	local kinds=0
+	[ ${#1} -ge 8 ] || return 1
+	[[ $1 =~ [a-z] ]] && kinds=$((kinds + 1))
+	[[ $1 =~ [A-Z] ]] && kinds=$((kinds + 1))
+	[[ $1 =~ [0-9] ]] && kinds=$((kinds + 1))
+	[[ $1 =~ [^a-zA-Z0-9] ]] && kinds=$((kinds + 1))
+	[ "$kinds" -ge 2 ]
+}
+random_password() { local p; until password_ok "${p:-}"; do p=$(random_string 12); done; echo "$p"; }
 
 local_net() {  # the network of the default interface, e.g. 192.168.18.0/24
 	local cidr a b c d len n mask
@@ -490,6 +515,34 @@ The file is $f." 9 76
 	esac
 }
 
+account_services() {  # the chosen services that have a login, in order
+	local s login_names=()
+	for s in $ACCOUNT_SERVICES; do pkg_listed "$s" "$CHOSEN" && login_names+=("$(svc_name "$s")"); done
+	join_and "${login_names[@]}"
+}
+
+ask_account() {  # one account for every web interface, or one per service
+	local n
+	n=$(for s in $ACCOUNT_SERVICES; do pkg_listed "$s" "$CHOSEN" && echo "$s"; done | wc -l)
+	ACCOUNT_SHARED=0
+	[ "$n" -gt 1 ] || return 0  # a single service asks for its own
+	n=$(wt --title "Admin account" --notags --menu \
+"$(account_services) have a login (Pi-hole: a password only).
+
+Use one user name and password for all of them?" 13 72 2 \
+		same "One account for all" \
+		separate "A separate account for each service") || return 1
+	[ "$n" = same ] || return 0
+	ACCOUNT_SHARED=1
+	ask_text ADMIN_USER "Admin account" "User name for $(account_services):" \
+		"${ADMIN_USER:-admin}" "$USER_RE" "$USER_HINT" || return 1
+	ask_password ADMIN_PASSWORD "Admin account" "Password for $ADMIN_USER." || return 1
+	PIHOLE_PASSWORD=$ADMIN_PASSWORD PIHOLE_PW_GENERATED=$ADMIN_PW_GENERATED
+	MIKHMON_ADMIN=$ADMIN_USER MIKHMON_PASSWORD=$ADMIN_PASSWORD MIKHMON_PW_GENERATED=$ADMIN_PW_GENERATED
+	KUMA_USER=$ADMIN_USER KUMA_PASSWORD=$ADMIN_PASSWORD KUMA_PW_GENERATED=$ADMIN_PW_GENERATED
+	NTOPNG_USER=$ADMIN_USER NTOPNG_PASSWORD=$ADMIN_PASSWORD NTOPNG_PW_GENERATED=$ADMIN_PW_GENERATED
+}
+
 ask_pihole_iface() {  # [force]: also ask when there is only one interface
 	ask_iface PIHOLE_IFACE "Pi-hole: network interface" "Pi-hole answers DNS queries arriving on this interface." "${1:-}" || return 1
 	fixed_address "$PIHOLE_IFACE" Pi-hole
@@ -530,10 +583,17 @@ Pi-hole needs this port. If it is Unbound, switch it to \"only for Pi-hole\" und
 	ask_pihole_iface || return 1
 	ask_pihole_dns || return 1
 	ask_port PIHOLE_PORT "Pi-hole" "$(free_port 80 8081 8090)" $1 || return 1
+	[ "$ACCOUNT_SHARED" -eq 1 ] && return 0
 	ask_password PIHOLE_PASSWORD "Pi-hole: admin password" "Password for the Pi-hole web interface."
 }
 
-ask_kuma() { ask_port KUMA_PORT "Uptime Kuma" "$(free_port 3001 3002 3003)" $1; }
+ask_kuma() {
+	ask_port KUMA_PORT "Uptime Kuma" "$(free_port 3001 3002 3003)" $1 || return 1
+	[ "$ACCOUNT_SHARED" -eq 1 ] && return 0
+	ask_text KUMA_USER "Uptime Kuma: admin account" "User name for logging in to Uptime Kuma:" \
+		"${KUMA_USER:-admin}" "$USER_RE" "$USER_HINT" || return 1
+	ask_password KUMA_PASSWORD "Uptime Kuma: admin password" "Password for the Uptime Kuma user $KUMA_USER."
+}
 
 ask_unbound() {
 	if is_installed pihole || pkg_listed pihole "$CHOSEN"; then
@@ -581,7 +641,12 @@ ask_ntopng_ifaces() {
 
 ask_ntopng() {
 	ask_port NTOPNG_PORT "ntopng" "$(free_port 3000 3002 3005)" $1 || return 1
-	ask_ntopng_ifaces
+	ask_ntopng_ifaces || return 1
+	[ "$ACCOUNT_SHARED" -eq 1 ] && return 0
+	ask_text NTOPNG_USER "ntopng: admin account" \
+"User name for logging in to ntopng. ntopng's built-in admin gets the same password, so admin / admin stops working." \
+		"${NTOPNG_USER:-admin}" "$USER_RE" "$USER_HINT" 11 || return 1
+	ask_password NTOPNG_PASSWORD "ntopng: admin password" "Password for the ntopng user $NTOPNG_USER."
 }
 
 ask_f2b_maxretry() {
@@ -675,9 +740,13 @@ ask_password() {  # ask_password VAR TITLE TEXT: empty = random; sets ${VAR}_GEN
 	while :; do
 		p1=$(wt --title "$2" --passwordbox "$3\n\nLeave it empty to get a random one, shown at the end." 11 64) || return 1
 		if [ -z "$p1" ]; then
-			printf -v "$1" '%s' "$(random_string 12)"
+			printf -v "$1" '%s' "$(random_password)"
 			printf -v "${1%_PASSWORD}_PW_GENERATED" 1
 			return 0
+		fi
+		if ! password_ok "$p1"; then
+			msg "Password too weak" "Use at least 8 characters, of at least two kinds: lowercase, uppercase, digits, others." 8 72
+			continue
 		fi
 		p2=$(wt --title "$2" --passwordbox "Type the password again:" 9 64) || return 1
 		if [ "$p1" = "$p2" ]; then
@@ -705,10 +774,12 @@ ask_mikhmon() {
 	fi
 
 	local name_re='^[A-Za-z0-9._-]{1,32}$'
-	ask_text MIKHMON_ADMIN "Mikhmon: admin account" \
+	if [ "$ACCOUNT_SHARED" -eq 0 ]; then
+		ask_text MIKHMON_ADMIN "Mikhmon: admin account" \
 "User name for logging in to Mikhmon (not the router's account):" \
-		"${MIKHMON_ADMIN:-mikhmon}" "$name_re" "Use 1-32 letters, digits, dots, dashes or underscores." || return 1
-	ask_password MIKHMON_PASSWORD "Mikhmon: admin password" "Password for the Mikhmon user $MIKHMON_ADMIN." || return 1
+			"${MIKHMON_ADMIN:-mikhmon}" "$name_re" "Use 1-32 letters, digits, dots, dashes or underscores." || return 1
+		ask_password MIKHMON_PASSWORD "Mikhmon: admin password" "Password for the Mikhmon user $MIKHMON_ADMIN." || return 1
+	fi
 
 	ROUTER_NAME=""
 	wt --title "Mikhmon: MikroTik router" --yesno \
@@ -738,11 +809,10 @@ Use this address anyway?" 15 72 && break
 	ask_text ROUTER_USER "Router: API user" "RouterOS user Mikhmon logs in with (it needs read and write rights for the hotspot):" \
 		"${ROUTER_USER:-admin}" "$name_re" "Use letters, digits, dots, dashes or underscores." || return 1
 	ROUTER_PASSWORD=$(wt --title "Router: API password" --passwordbox "Password of the RouterOS user $ROUTER_USER:" 9 64) || return 1
-	ask_text ROUTER_HOTSPOT "Router: hotspot name" "Name of the hotspot, printed on vouchers:" \
-		"${ROUTER_HOTSPOT:-$ROUTER_NAME Hotspot}" '^[A-Za-z0-9 ._-]{1,40}$' "Use 1-40 letters, digits, spaces, dots, dashes or underscores." || return 1
-	ask_text ROUTER_DNSNAME "Router: hotspot DNS name" \
-"DNS name of the hotspot login page (IP > Hotspot > Server Profiles > DNS Name), printed on vouchers. May be empty." \
-		"$ROUTER_DNSNAME" '^[A-Za-z0-9.-]{0,63}$' "Use a host name like hotspot.lan, or leave it empty." 11 || return 1
+	# Mikhmon is used here to monitor traffic, not to sell vouchers: the
+	# hotspot name and DNS name (the login address) printed on vouchers are
+	# not asked. Mikhmon's settings page can set them.
+	ROUTER_HOTSPOT=$ROUTER_NAME ROUTER_DNSNAME=""
 	return 0
 }
 
@@ -989,11 +1059,36 @@ install_kuma() {
 
 	progress 92 "Uptime Kuma: starting the service"
 	install -d -m 755 "$CONF_DIR"
-	printf 'UPTIME_KUMA_PORT=%s\n' "$KUMA_PORT" > "$CONF_DIR/uptime-kuma.env"
+	# SQLite, so Kuma skips its database setup page and the admin account
+	# can be created right away.
+	printf 'UPTIME_KUMA_PORT=%s\nUPTIME_KUMA_DB_TYPE=sqlite\n' "$KUMA_PORT" > "$CONF_DIR/uptime-kuma.env"
 	save_state
 	systemctl daemon-reload
 	systemctl enable --now uptime-kuma.service
 	wait_http uptime-kuma.service "$KUMA_PORT" 180
+	progress 97 "Uptime Kuma: creating the admin account"
+	kuma_create_user
+}
+
+# Through Kuma's own "setup" event, as its first-visit page does. Kuma
+# refuses it when an account exists already (data kept from an earlier
+# install); that account then stays.
+kuma_create_user() {
+	local out
+	out=$(cd "$KUMA_DIR" && KUMA_SETUP_URL="http://127.0.0.1:$KUMA_PORT" \
+		KUMA_SETUP_USER=$KUMA_USER KUMA_SETUP_PASSWORD=$KUMA_PASSWORD node -e '
+const { io } = require("socket.io-client");
+const s = io(process.env.KUMA_SETUP_URL, { transports: ["websocket"], reconnection: false });
+const done = (code, text) => { console.log(text); s.close(); process.exit(code); };
+setTimeout(() => done(1, "no answer from Uptime Kuma"), 60000);
+s.on("connect_error", (e) => done(1, "cannot connect: " + e.message));
+s.on("connect", () => s.emit("setup", process.env.KUMA_SETUP_USER, process.env.KUMA_SETUP_PASSWORD,
+	(r) => done(r.ok ? 0 : (/initialized/.test(r.msg) ? 3 : 1), r.msg)));
+') && { echo "Uptime Kuma: account $KUMA_USER created"; return 0; }
+	case $? in
+		3) echo "Uptime Kuma: an account exists already (kept data); it stays: $out"; KUMA_USER="" ;;
+		*) echo "Uptime Kuma: creating the account failed: $out"; return 1 ;;
+	esac
 }
 
 uninstall_kuma() {
@@ -1373,6 +1468,36 @@ install_ntopng() {
 	systemctl restart ntopng.service
 	progress 80 "ntopng: starting (it prepares its data first, a few minutes on slow machines)"
 	wait_http ntopng.service "$NTOPNG_PORT" 420
+	progress 98 "ntopng: setting the admin account"
+	ntopng_set_account
+}
+
+json_str() { local v=${1//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
+
+# ntopng keeps its users in Redis, each password as an MD5 hash. The
+# built-in admin always gets the password, so admin / admin stops working
+# (and ntopng no longer forces a change at the first login); another user
+# name is added as an administrator through ntopng's REST API.
+ntopng_set_account() {
+	local hash key out
+	hash=$(printf '%s' "$NTOPNG_PASSWORD" | md5sum | cut -d' ' -f1)
+	redis-cli SET ntopng.user.admin.password "$hash" >/dev/null
+	redis-cli SET ntopng.prefs.admin_password_changed 1 >/dev/null
+	[ "$NTOPNG_USER" = admin ] && return 0
+	key="ntopng.user.$NTOPNG_USER.password"
+	if [ "$(redis-cli EXISTS "$key")" = 1 ]; then
+		redis-cli SET "$key" "$hash" >/dev/null
+		return 0
+	fi
+	( umask 077
+	  printf 'user = %s\n' "$(json_str "admin:$NTOPNG_PASSWORD")" > "$JOB_TMP/ntopng-auth"
+	  printf '{"username": %s, "full_name": %s, "password": %s, "confirm_password": %s, "user_role": "administrator", "allowed_interface": "", "allowed_networks": "0.0.0.0/0,::/0", "allow_historical_flows": "1", "allow_alerts": "1", "allow_pcap_download": "1"}' \
+		"$(json_str "$NTOPNG_USER")" "$(json_str "$NTOPNG_USER")" "$(json_str "$NTOPNG_PASSWORD")" "$(json_str "$NTOPNG_PASSWORD")" \
+		> "$JOB_TMP/ntopng-user.json" )
+	out=$(curl -sS -K "$JOB_TMP/ntopng-auth" -H 'Content-Type: application/json' \
+		--data @"$JOB_TMP/ntopng-user.json" "http://127.0.0.1:$NTOPNG_PORT/lua/rest/v2/add/ntopng/user.lua")
+	echo "ntopng: add user $NTOPNG_USER: $out"
+	grep -q '"rc": *0[,}]' <<<"$out"
 }
 
 uninstall_ntopng() {
@@ -1942,14 +2067,45 @@ status_text() {
 
 screen_status() { msg "Status" "$(status_text)\n\nLog: $LOG" 19 78; }
 
+login_text() {  # login_text USER PASSWORD GENERATED
+	if [ "$3" -eq 1 ]; then echo "$1 / $2  (write it down)"
+	else echo "$1 / the password you chose"; fi
+}
+
+accounts_text() {  # the logins of the services just installed, for the final message
+	local s out=""
+	if [ "$ACCOUNT_SHARED" -eq 1 ]; then
+		out="\n\nLogin for $(account_services): $(login_text "$ADMIN_USER" "$ADMIN_PASSWORD" "$ADMIN_PW_GENERATED")"
+		pkg_listed pihole "$CHOSEN" && out+="\n(Pi-hole asks for the password only.)"
+		pkg_listed mikhmon "$CHOSEN" && [ "$MIKHMON_REUSE" -eq 1 ] && out+="\nMikhmon kept its earlier account."
+		pkg_listed kuma "$CHOSEN" && [ -z "$KUMA_USER" ] && out+="\nUptime Kuma kept its earlier account."
+		echo "$out"
+		return 0
+	fi
+	out="\n"
+	for s in $ACCOUNT_SERVICES; do
+		pkg_listed "$s" "$CHOSEN" || continue
+		case $s in
+			mikhmon) [ "$MIKHMON_REUSE" -eq 1 ] || out+="\nMikhmon login:      $(login_text "$MIKHMON_ADMIN" "$MIKHMON_PASSWORD" "$MIKHMON_PW_GENERATED")" ;;
+			kuma) [ -z "$KUMA_USER" ] || out+="\nUptime Kuma login:  $(login_text "$KUMA_USER" "$KUMA_PASSWORD" "$KUMA_PW_GENERATED")" ;;
+			pihole)
+				out+="\nPi-hole password:   "
+				[ "$PIHOLE_PW_GENERATED" -eq 1 ] && out+="$PIHOLE_PASSWORD  (write it down)" || out+="the one you chose"
+				;;
+			ntopng) out+="\nntopng login:       $(login_text "$NTOPNG_USER" "$NTOPNG_PASSWORD" "$NTOPNG_PW_GENERATED")" ;;
+		esac
+	done
+	echo "$out"
+}
+
 screen_install() {
 	local missing items=() s chosen taken=""
 	ASK_PORT_OWN=""
 	missing=$(missing_list)
 	[ -n "$missing" ] || { msg "Install" "All services are installed."; return 0; }
-	# The monitoring services are checked at first; the others are extras.
+	# The main services are checked at first; the others are extras.
 	for s in $missing; do
-		case $s in pihole|kuma|mikhmon|mrtg) items+=("$s" "$(svc_desc "$s")" ON) ;; *) items+=("$s" "$(svc_desc "$s")" OFF) ;; esac
+		case $s in mikhmon|kuma|pihole|ntopng) items+=("$s" "$(svc_desc "$s")" ON) ;; *) items+=("$s" "$(svc_desc "$s")" OFF) ;; esac
 	done
 	chosen=$(wt --title "Install services" --notags --separate-output --checklist \
 "Choose the services to install (Space toggles, Enter confirms). Each runs directly under systemd." \
@@ -1957,6 +2113,7 @@ screen_install() {
 	chosen=$(echo $chosen)
 	[ -n "$chosen" ] || return 0
 	CHOSEN=$chosen
+	ask_account || return 0
 
 	# Ports already used by installed services are off-limits too.
 	for s in $(installed_list); do taken+=" $(svc_port "$s")"; done
@@ -1982,8 +2139,8 @@ screen_install() {
 				if [ "$UNBOUND_MODE" = lan ]; then text+="\n  Unbound       DNS server on $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")), port 53"
 				else text+="\n  Unbound       for Pi-hole, on $UNBOUND_FOR_PIHOLE"; fi
 				;;
-			kuma) text+="\n  Uptime Kuma   latest release, port $KUMA_PORT" ;;
-			ntopng) text+="\n  ntopng        Community edition, port $NTOPNG_PORT, watching ${NTOPNG_IFACES// /, }" ;;
+			kuma) text+="\n  Uptime Kuma   latest release, port $KUMA_PORT${KUMA_USER:+, user $KUMA_USER}" ;;
+			ntopng) text+="\n  ntopng        Community edition, port $NTOPNG_PORT, user $NTOPNG_USER\n                watching ${NTOPNG_IFACES// /, }" ;;
 			fail2ban) text+="\n  fail2ban      SSH: $F2B_BANTIME ban after $F2B_MAXRETRY failed logins" ;;
 			cloudflared) text+="\n  cloudflared   tunnel token ${CF_TOKEN:0:6}...${CF_TOKEN: -4}" ;;
 			docker) text+="\n  Docker        Engine, CLI and Compose; docker group: ${DOCKER_USERS:-nobody}" ;;
@@ -1996,6 +2153,7 @@ screen_install() {
 				;;
 		esac
 	done
+	[ "$ACCOUNT_SHARED" -eq 1 ] && text+="\n\nOne admin account for $(account_services): $ADMIN_USER"
 	local src=("the BlankOn archive") repos=()
 	pkg_listed pihole "$chosen" && src+=("Pi-hole's site")
 	pkg_listed kuma "$chosen" || pkg_listed mikhmon "$chosen" && src+=("GitHub")
@@ -2020,26 +2178,21 @@ screen_install() {
 
 	text="Installed:\n"
 	for s in $chosen; do text+="\n  $(printf '%-12s' "$(svc_name "$s")") $(svc_info "$s")"; done
+	text+=$(accounts_text)
 	if pkg_listed pihole "$chosen"; then
-		text+="\n\nPi-hole web password: "
-		[ "$PIHOLE_PW_GENERATED" -eq 1 ] && text+="$PIHOLE_PASSWORD  (write it down)" || text+="the one you chose"
-		text+="\nChange it any time with: sudo pihole setpassword"
-		text+="\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$PIHOLE_IFACE")."
+		text+="\n\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$PIHOLE_IFACE")."
 	fi
 	if pkg_listed unbound "$chosen" && [ "$UNBOUND_MODE" = lan ]; then
 		text+="\n\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$UNBOUND_IFACE")."
 	fi
-	pkg_listed kuma "$chosen" && text+="\n\nUptime Kuma asks you to create its admin account on first visit."
-	pkg_listed ntopng "$chosen" && text+="\n\nntopng: log in as admin / admin; it asks for a new password at once."
+	if pkg_listed kuma "$chosen" && [ -z "$KUMA_USER" ]; then
+		text+="\n\nUptime Kuma kept its earlier data and account."
+	fi
 	pkg_listed cloudflared "$chosen" && text+="\n\ncloudflared is connected. Add public hostnames to the tunnel in the Cloudflare dashboard."
 	if pkg_listed docker "$chosen" && [ -n "$DOCKER_USERS" ]; then
 		text+="\n\nDocker: ${DOCKER_USERS// /, } can use docker after logging in again."
 	fi
 	pkg_listed mrtg "$chosen" && text+="\n\nMRTG draws its first graph points after 10 minutes."
-	if pkg_listed mikhmon "$chosen" && [ "$MIKHMON_REUSE" -eq 0 ]; then
-		text+="\n\nMikhmon login: $MIKHMON_ADMIN / "
-		[ "$MIKHMON_PW_GENERATED" -eq 1 ] && text+="$MIKHMON_PASSWORD  (write it down)" || text+="the password you chose"
-	fi
 	msg "Installation complete" "$text" $(( $(text_h "$text") + 6 )) 78
 }
 

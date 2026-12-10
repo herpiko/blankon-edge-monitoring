@@ -4,11 +4,11 @@ A Debian package for BlankOn Edge that provides `blankon-edge-monitoring-setup`.
 
 | Service | What it is | How it is installed | Unit(s) | Default port |
 |---|---|---|---|---|
-| Pi-hole | DNS ad blocker | Official installer, unattended, from a pre-seeded `/etc/pihole/pihole.toml` | `pihole-FTL.service` (Pi-hole's own) | 53 for DNS, 80 for the web UI (8081 if 80 is taken) |
-| Unbound | Private recursive DNS resolver | `unbound` and `dns-root-data` from the archive; settings in `/etc/unbound/unbound.conf.d/blankon-edge-monitoring.conf` | `unbound.service` | 5335 on 127.0.0.1 behind Pi-hole, or 53 as the network's DNS server |
-| Uptime Kuma | Uptime monitor | Release tarball from GitHub into `/opt/uptime-kuma`, then `npm ci`; Node.js comes from the archive | `uptime-kuma.service` (DynamicUser, data in `/var/lib/uptime-kuma`) | 3001 |
-| ntopng | Network traffic analysis (Community edition) | ntop's apt repository for Debian 13 (BlankOn 12 has the same libraries) | `ntopng.service` (ntop's own), plus `redis-server.service` | 3000 |
 | Mikhmon | MikroTik hotspot monitor (users, vouchers, traffic) | [laksa19/mikhmonv3](https://github.com/laksa19/mikhmonv3) from GitHub into `/opt/mikhmon`, run by its own lighttpd + `php-cgi` | `blankon-mikhmon.service` (user `blankon-mikhmon`) | 8085 |
+| Uptime Kuma | Uptime monitor | Release tarball from GitHub into `/opt/uptime-kuma`, then `npm ci`; Node.js comes from the archive | `uptime-kuma.service` (DynamicUser, data in `/var/lib/uptime-kuma`) | 3001 |
+| Pi-hole | DNS ad blocker | Official installer, unattended, from a pre-seeded `/etc/pihole/pihole.toml` | `pihole-FTL.service` (Pi-hole's own) | 53 for DNS, 80 for the web UI (8081 if 80 is taken) |
+| ntopng | Network traffic analysis (Community edition) | ntop's apt repository for Debian 13 (BlankOn 12 has the same libraries) | `ntopng.service` (ntop's own), plus `redis-server.service` | 3000 |
+| Unbound | Private recursive DNS resolver | `unbound` and `dns-root-data` from the archive; settings in `/etc/unbound/unbound.conf.d/blankon-edge-monitoring.conf` | `unbound.service` | 5335 on 127.0.0.1 behind Pi-hole, or 53 as the network's DNS server |
 | fail2ban | Bans addresses that guess SSH passwords | `fail2ban` and `nftables` from the archive; settings in `/etc/fail2ban/jail.d/blankon-edge-monitoring.local` | `fail2ban.service` | none |
 | cloudflared | Cloudflare Tunnel: reach this machine's services from the internet without opening ports | Cloudflare's apt repository; the tunnel token goes in `/etc/blankon-edge-monitoring/cloudflared.env` (root only) | `blankon-cloudflared.service` (DynamicUser) | none (outbound only) |
 | Docker | Containers | `docker.io`, `docker-cli` and `docker-compose` from the archive | `docker.service`, `docker.socket` | none |
@@ -19,17 +19,17 @@ Nothing is bundled in the image: each service is downloaded when it is installed
 ## Use
 
 ```sh
-sudo apt install ./build/blankon-edge-monitoring_0.4.0_all.deb
+sudo apt install ./build/blankon-edge-monitoring_0.5.0_all.deb
 sudo blankon-edge-monitoring-setup
 blankon-edge-monitoring-setup --status   # plain-text status, no root needed
 ```
 
-**First run.** Pick the services to install (Pi-hole, Uptime Kuma, Mikhmon and MRTG are checked at first), then answer the questions:
-- **Pi-hole:** the interface (if there are several), the upstream DNS, the web port and the admin password. Leave the password empty to get a random one. If the interface got its address from DHCP, the tool offers to set a static one (see below). The upstream DNS is prefilled with 1.1.1.1, or with Unbound (`127.0.0.1#5335`) when Unbound is installed or chosen too.
+**First run.** Pick the services to install (Mikhmon, Uptime Kuma, Pi-hole and ntopng are checked at first; the others follow unchecked). If more than one of Mikhmon, Uptime Kuma, Pi-hole and ntopng is chosen, setup then asks whether they share **one admin account**. If they do, it asks once for a user name (lowercase, default `admin`) and a password (typed twice; empty = a random one, shown at the end). Otherwise each service asks for its own. Passwords need at least 8 characters of at least two kinds (lowercase, uppercase, digits, others), as Uptime Kuma requires. Then answer the questions:
+- **Mikhmon:** its port, and its admin account unless shared (empty password = random one). Optionally a MikroTik router: name, address (`IP` or `IP:PORT`, API port 8728 by default), RouterOS user and password. Mikhmon is used here to monitor traffic, so the voucher settings (hotspot name and DNS name, the login address printed on vouchers) are not asked; set them in Mikhmon's settings if you sell vouchers. Setup tests whether the router's API port answers and warns if not. More routers can be added in Mikhmon's web interface.
+- **Uptime Kuma:** its port, and its admin account unless shared. Setup creates that account at install (through Kuma's own first-visit setup, with SQLite as its database), so Kuma does not ask for one in the browser. If Kuma's data was kept from an earlier install, its account stays.
+- **Pi-hole:** the interface (if there are several), the upstream DNS, the web port, and the admin password unless shared. Leave the password empty to get a random one. If the interface got its address from DHCP, the tool offers to set a static one (see below). The upstream DNS is prefilled with 1.1.1.1, or with Unbound (`127.0.0.1#5335`) when Unbound is installed or chosen too.
+- **ntopng:** its port, the interfaces to watch, and its admin account unless shared. ntopng's built-in `admin` gets the password (so admin / admin stops working); another user name is added as an administrator through ntopng's REST API.
 - **Unbound:** with Pi-hole (installed or chosen), nothing: it listens on `127.0.0.1#5335` and Pi-hole uses it. It is installed before Pi-hole. Without Pi-hole, either the same, for a Pi-hole installed later, or as the network's DNS server on port 53 of a chosen interface (queries allowed from private networks); if that interface got its address from DHCP, setup offers a static one too.
-- **Uptime Kuma:** its port.
-- **ntopng:** its port and the interfaces to watch. Log in as admin / admin; ntopng asks for a new password at once.
-- **Mikhmon:** its port and its admin account (empty password = random one). Optionally a MikroTik router: name, address (`IP` or `IP:PORT`, API port 8728 by default), RouterOS user and password, hotspot name and hotspot DNS name. Setup tests whether the router's API port answers and warns if not. More routers can be added in Mikhmon's web interface.
 - **fail2ban:** how many failed SSH logins in 10 minutes earn a ban, how long a ban lasts, and the addresses never banned (add the network you administer from).
 - **cloudflared:** the tunnel token. Create the tunnel in the Cloudflare dashboard (Zero Trust > Networks > Tunnels), then paste its install command or just the token. Public hostnames are set in the dashboard. Install waits until Cloudflare registers a connection.
 - **Docker:** the users who may run `docker` without sudo (they join the `docker` group).

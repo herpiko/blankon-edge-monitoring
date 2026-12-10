@@ -1,3 +1,22 @@
+blankon-edge-monitoring (0.5.0) sinambung; urgency=medium
+
+  * One admin account: when several of Mikhmon, Uptime Kuma, Pi-hole and
+    ntopng are installed, ask once for a user name and password (or
+    choose one per service). Uptime Kuma's account is created at install
+    (no first-visit setup page); ntopng's admin gets the password instead
+    of admin / admin, and another user name is added as an administrator.
+    Passwords need 8 characters of two kinds, as Uptime Kuma requires.
+  * Pi-hole's admin password was never set: BlankOn's sudo secure_path
+    leaves out /usr/local/bin, where Pi-hole puts "pihole". Setup adds
+    /usr/local/sbin and /usr/local/bin to its PATH. Pi-hole installed by
+    earlier versions has no password; set one under Change settings.
+  * Installer order: Mikhmon, Uptime Kuma, Pi-hole and ntopng (checked at
+    first), then Unbound, fail2ban, cloudflared, Docker and MRTG.
+  * Mikhmon: the hotspot name and DNS name (voucher settings) are no
+    longer asked; Mikhmon is used to monitor traffic.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 22:00:00 +0700
+
 blankon-edge-monitoring (0.4.0) sinambung; urgency=medium
 
   * Static address: when Pi-hole's or Unbound's interface got its address
