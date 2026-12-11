@@ -2300,7 +2300,7 @@ screen_install() {
 				if [ "$UNBOUND_MODE" = lan ]; then text+="\n  Unbound       DNS server on $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")), port 53"
 				else text+="\n  Unbound       for Pi-hole, on $UNBOUND_FOR_PIHOLE"; fi
 				;;
-			kuma) text+="\n  Uptime Kuma   latest release, port $KUMA_PORT${KUMA_USER:+, user $KUMA_USER}" ;;
+			kuma) text+="\n  Uptime Kuma   $(offline && echo "$(offline_version uptime_kuma)" || echo "latest release"), port $KUMA_PORT${KUMA_USER:+, user $KUMA_USER}" ;;
 			ntopng) text+="\n  ntopng        Community edition, port $NTOPNG_PORT, user $NTOPNG_USER\n                watching ${NTOPNG_IFACES// /, }" ;;
 			fail2ban) text+="\n  fail2ban      SSH: $F2B_BANTIME ban after $F2B_MAXRETRY failed logins" ;;
 			cloudflared) text+="\n  cloudflared   tunnel token ${CF_TOKEN:0:6}...${CF_TOKEN: -4}" ;;
@@ -2325,11 +2325,13 @@ screen_install() {
 	[ ${#repos[@]} -eq 2 ] && src+=("${repos[0]} and ${repos[1]} repositories")
 	if offline; then
 		text+="\n\nEverything comes from this machine (blankon-edge-monitoring-offline); nothing is downloaded."
+		[ ${#repos[@]} -eq 1 ] && text+=" ${repos[0]} repository is added too, so apt updates its packages once the machine is online."
+		[ ${#repos[@]} -eq 2 ] && text+=" ${repos[0]} and ${repos[1]} repositories are added too, so apt updates their packages once the machine is online."
 	else
 		text+="\n\nThis downloads from $(join_and "${src[@]}")."
+		[ ${#repos[@]} -eq 1 ] && text+=" That repository stays configured, so apt keeps its packages up to date."
+		[ ${#repos[@]} -eq 2 ] && text+=" Those repositories stay configured, so apt keeps their packages up to date."
 	fi
-	[ ${#repos[@]} -eq 1 ] && text+=" That repository stays configured, so apt keeps its packages up to date."
-	[ ${#repos[@]} -eq 2 ] && text+=" Those repositories stay configured, so apt keeps their packages up to date."
 	text+="\n\nInstall now?"
 	# Lines plus frame, buttons and room for wrapped lines.
 	wt --title "Ready to install" --yesno "$text" "$(box_h $(( $(text_h "$text") + 9 )))" 78 || return 0

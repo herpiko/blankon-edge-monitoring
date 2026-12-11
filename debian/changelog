@@ -1,3 +1,14 @@
+blankon-edge-monitoring-offline (0.6.4) sinambung; urgency=medium
+
+  * Install summary, offline: shows the bundled Uptime Kuma version
+    instead of "latest release", and says that ntop's or Cloudflare's
+    repository is added for updates once the machine is online.
+  * Tested on the QEMU VM with all outgoing traffic rejected: Mikhmon,
+    Uptime Kuma, Pi-hole and ntopng install from the bundle and accept
+    the shared account.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 04:45:00 +0700
+
 blankon-edge-monitoring-offline (0.6.3) sinambung; urgency=medium
 
   * debian/ is now the offline packaging on this branch (the online
