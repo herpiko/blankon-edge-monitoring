@@ -52,6 +52,7 @@ export HOME=$TMP/home npm_config_cache=$TMP/npm-cache
 mkdir -p "$HOME"
 rm -rf "$OUT"
 install -d "$OUT/repo" "$OUT/pihole/ftl" "$OUT/keys"
+OUT=$(cd "$OUT" && pwd -P)  # absolute: apt needs absolute key paths
 fetch() { curl -fsSL --retry 3 --retry-delay 5 "$@"; }
 remote_ref() { git ls-remote "$1" "$2" | cut -f1 | head -n1; }  # remote_ref URL REF
 
