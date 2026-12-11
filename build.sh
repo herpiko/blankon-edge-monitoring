@@ -21,7 +21,7 @@ podman run --rm -v "$HERE:/work/blankon-edge-monitoring" -w /work/blankon-edge-m
 	fi
 	ln -sfn build/offline-bundle offline-bundle
 	trap "rm -f offline-bundle; dh_clean" EXIT
-	dpkg-buildpackage -us -uc -b
+	dpkg-buildpackage -d -us -uc -b
 	cp ../blankon-edge-monitoring-offline_*.deb build/'
 ls -l "$HERE"/build/blankon-edge-monitoring-offline_*.deb
 cat "$HERE/build/offline-bundle/VERSIONS"
