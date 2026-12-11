@@ -1,8 +1,14 @@
 #!/bin/bash
 # fetch-bundle.sh OUT: download everything blankon-edge-monitoring-setup
 # needs, so that blankon-edge-monitoring-offline installs every service with
-# no network. Runs as root inside a BlankOn container (see build-offline.sh),
-# with network. OUT ends up as /usr/share/blankon-edge-monitoring/offline.
+# no network. debian/rules runs it during the package build, which needs
+# network; root is not needed and nothing outside OUT and a temporary
+# directory is changed. Build-Depends brings the tools (curl, git, nodejs,
+# apt-utils). OUT ends up as /usr/share/blankon-edge-monitoring/offline.
+#
+# GitHub's API is not used (it limits unauthenticated clients): versions
+# come from git ls-remote. KUMA_VERSION or MIKHMON_REF in the environment
+# pin Uptime Kuma's release tag or Mikhmon's commit.
 #
 #   repo/             a flat apt repository: every service's packages with
 #                     their whole dependency closure (the BlankOn archive,
@@ -37,32 +43,55 @@ SERVICE_PKGS="unbound dns-root-data nodejs iputils-ping ntopng lighttpd php-cgi 
 fail2ban nftables cloudflared docker.io docker-cli docker-compose mrtg snmpd"
 SELF_PKGS="bash ca-certificates curl iproute2 passwd systemd tar whiptail"
 
-export DEBIAN_FRONTEND=noninteractive
+for tool in curl git node apt-ftparchive perl; do
+	command -v "$tool" >/dev/null || { echo "fetch-bundle.sh needs $tool (see Build-Depends)"; exit 1; }
+done
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+export HOME=$TMP/home npm_config_cache=$TMP/npm-cache
+mkdir -p "$HOME"
 rm -rf "$OUT"
-install -d "$OUT/repo" "$OUT/pihole/ftl"
+install -d "$OUT/repo" "$OUT/pihole/ftl" "$OUT/keys"
 fetch() { curl -fsSL --retry 3 --retry-delay 5 "$@"; }
+remote_ref() { git ls-remote "$1" "$2" | cut -f1 | head -n1; }  # remote_ref URL REF
 
-echo "== tools"
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends ca-certificates curl git apt-utils >/dev/null
-
-echo "== ntop's and Cloudflare's repositories"
+echo "== ntop's and Cloudflare's repository keys"
 fetch "$NTOP_URL/all/apt-ntop-stable.deb" -o "$TMP/apt-ntop.deb"
 dpkg-deb -x "$TMP/apt-ntop.deb" "$TMP/apt-ntop"
-install -m 644 "$TMP/apt-ntop/usr/share/keyrings/ntop-archive-keyring.gpg" /usr/share/keyrings/bundle-ntop.gpg
-fetch "$CF_URL/cloudflare-main.gpg" -o /usr/share/keyrings/bundle-cloudflare.gpg
+install -m 644 "$TMP/apt-ntop/usr/share/keyrings/ntop-archive-keyring.gpg" "$OUT/keys/ntop.gpg"
+fetch "$CF_URL/cloudflare-main.gpg" -o "$OUT/keys/cloudflare.gpg"
 # Setup adds these repositories too (signed by these keys), so ntopng and
 # cloudflared get updates once the machine is online.
-install -d "$OUT/keys"
-cp /usr/share/keyrings/bundle-ntop.gpg "$OUT/keys/ntop.gpg"
-cp /usr/share/keyrings/bundle-cloudflare.gpg "$OUT/keys/cloudflare.gpg"
-cat > /etc/apt/sources.list.d/bundle.list <<EOF
-deb [signed-by=/usr/share/keyrings/bundle-ntop.gpg] $NTOP_URL/ x64/
-deb [signed-by=/usr/share/keyrings/bundle-ntop.gpg] $NTOP_URL/ all/
-deb [signed-by=/usr/share/keyrings/bundle-cloudflare.gpg] $CF_URL/cloudflared any main
+
+echo "== package lists"
+# A private apt: this system's sources plus ntop's and Cloudflare's, its
+# own lists and cache, and an empty dpkg status, so the dependency closure
+# below counts nothing as installed.
+A=$TMP/apt
+install -d "$A/lists/partial" "$A/cache/archives/partial" "$A/sources.list.d"
+: > "$A/status"
+[ -f /etc/apt/sources.list ] && cp /etc/apt/sources.list "$A/sources.list" || : > "$A/sources.list"
+for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+	[ -f "$f" ] && cp "$f" "$A/sources.list.d/"
+done
+cat > "$A/sources.list.d/bundle.list" <<EOF
+deb [signed-by=$OUT/keys/ntop.gpg] $NTOP_URL/ x64/
+deb [signed-by=$OUT/keys/ntop.gpg] $NTOP_URL/ all/
+deb [signed-by=$OUT/keys/cloudflare.gpg] $CF_URL/cloudflared any main
 EOF
+cat > "$A/apt.conf" <<EOF
+Dir::State "$A";
+Dir::State::Lists "$A/lists";
+Dir::State::status "$A/status";
+Dir::Cache "$A/cache";
+Dir::Etc::SourceList "$A/sources.list";
+Dir::Etc::SourceParts "$A/sources.list.d";
+Debug::NoLocking "true";
+APT::Sandbox::User "$(id -un)";
+APT::Architecture "$ARCH";
+APT::Architectures { "$ARCH"; };
+EOF
+export APT_CONFIG=$A/apt.conf
 apt-get update -qq
 
 echo "== Pi-hole's installer and its dependencies"
@@ -115,23 +144,26 @@ patch_installer "$BLOCKLIST_URL" "file://$DEST/pihole/blocklist-hosts"
 install -m 755 "$TMP/basic-install.sh" "$OUT/pihole/basic-install.sh"
 
 echo "== Uptime Kuma"
-apt-get install -y -qq --no-install-recommends nodejs >/dev/null
-KUMA_VERSION=$(fetch "https://api.github.com/repos/$KUMA_REPO/releases/latest" \
-	| sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
+# The highest release tag (x.y.z, no beta). Its modules are built here,
+# against the archive's Node.js, the one the target runs.
+if [ -z "${KUMA_VERSION:-}" ]; then
+	KUMA_VERSION=$(git ls-remote --tags --refs "https://github.com/$KUMA_REPO.git" \
+		| sed -n 's#.*refs/tags/\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -n1)
+fi
 [ -n "$KUMA_VERSION" ] || { echo "Uptime Kuma's latest release not found"; exit 1; }
+echo "Uptime Kuma $KUMA_VERSION, Node.js $(node --version)"
 npm_url=$(fetch https://registry.npmjs.org/npm/latest | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).dist.tarball')
 install -d "$TMP/npm" "$TMP/kuma"
 fetch "$npm_url" | tar -xz -C "$TMP/npm" --strip-components=1
 fetch "https://github.com/$KUMA_REPO/archive/refs/tags/$KUMA_VERSION.tar.gz" | tar -xz -C "$TMP/kuma" --strip-components=1
-(cd "$TMP/kuma" && npm_config_cache="$TMP/npm-cache" node "$TMP/npm/bin/npm-cli.js" ci \
+(cd "$TMP/kuma" && node "$TMP/npm/bin/npm-cli.js" ci \
 	--omit dev --no-audit --no-fund --no-update-notifier)
 (cd "$TMP/kuma" && node extra/download-dist.js)
 [ -f "$TMP/kuma/dist/index.html" ] || { echo "Uptime Kuma's dist/ is missing"; exit 1; }
 tar -czf "$OUT/uptime-kuma.tar.gz" -C "$TMP/kuma" .
 
 echo "== Mikhmon"
-MIKHMON_SHA=$(fetch "https://api.github.com/repos/$MIKHMON_REPO/commits/master" \
-	| sed -n 's/^  "sha": "\([0-9a-f]*\)".*/\1/p' | head -n1)
+MIKHMON_SHA=${MIKHMON_REF:-$(remote_ref "https://github.com/$MIKHMON_REPO.git" refs/heads/master)}
 [ -n "$MIKHMON_SHA" ] || { echo "Mikhmon's latest commit not found"; exit 1; }
 fetch "https://github.com/$MIKHMON_REPO/archive/$MIKHMON_SHA.tar.gz" -o "$OUT/mikhmon.tar.gz"
 

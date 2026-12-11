@@ -1,5 +1,7 @@
 # blankon-edge-monitoring
 
+> **This is the `offline` branch.** Its `debian/` builds `blankon-edge-monitoring-offline` (see [Offline package](#offline-package)). The online package, `blankon-edge-monitoring`, is built from `main`. Both ship the same setup tool. When merging `main` into this branch, keep this branch's `debian/` and `build.sh`.
+
 A Debian package for BlankOn Edge that provides `blankon-edge-monitoring-setup`. This is a whiptail TUI that installs and manages these services directly under systemd:
 
 | Service | What it is | How it is installed | Unit(s) | Default port |
@@ -19,7 +21,7 @@ Nothing is bundled in the image: each service is downloaded when it is installed
 ## Use
 
 ```sh
-sudo apt install ./build/blankon-edge-monitoring_0.6.2_all.deb
+sudo apt install ./build/blankon-edge-monitoring-offline_0.6.3_amd64.deb
 sudo blankon-edge-monitoring-setup
 blankon-edge-monitoring-setup --status   # plain-text status, no root needed
 ```
@@ -98,11 +100,12 @@ What the bundle holds and how setup uses it:
 ## Build
 
 ```sh
-./build.sh                     # blankon-edge-monitoring, in a BlankOn container, result in build/
-./build-offline.sh             # blankon-edge-monitoring-offline (amd64), result in build/
-./build-offline.sh --refresh   # the same, fetching the bundle again
+./build.sh             # blankon-edge-monitoring-offline (amd64), in a BlankOn container, result in build/
+./build.sh --refresh   # the same, fetching the bundle again
 ```
 
-`build-offline.sh` runs `offline/fetch-bundle.sh` in the container (with network) to fill `build/offline-bundle/`, kept between builds, then builds with `debian-offline/` in place of `debian/`. The fetch takes the newest Pi-hole, FTL, Uptime Kuma and Mikhmon, and the archive's and ntop's current packages. It stops if Pi-hole's installer no longer contains an address it patches.
+The bundle is fetched during the package build: `debian/rules` runs `offline/fetch-bundle.sh offline-bundle` unless `offline-bundle/VERSIONS` already exists, so a plain `dpkg-buildpackage` (or irgsh's pbuilder) works as long as the build has network. Root is not needed: the script uses a private apt configuration (this system's sources plus ntop's and Cloudflare's repositories) and changes nothing outside the bundle and a temporary directory. Its tools come from Build-Depends. `build.sh` keeps the bundle in `build/offline-bundle/` and links it as `offline-bundle`, so rebuilds skip the fetch.
 
-The package is `Architecture: all` and native (`3.0 (native)`). The units are shipped, but debhelper is told not to enable or start them; only the setup tool does that.
+The fetch takes the newest Pi-hole, FTL, Uptime Kuma release and Mikhmon commit, and the archive's, ntop's and Cloudflare's current packages. It does not use GitHub's API: versions come from `git ls-remote`. `KUMA_VERSION=2.5.13` or `MIKHMON_REF=<commit>` in the environment pins one. It stops if Pi-hole's installer no longer contains an address it patches.
+
+The package is native (`3.0 (native)`). The units are shipped, but debhelper is told not to enable or start them; only the setup tool does that.

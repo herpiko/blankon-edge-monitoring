@@ -1,8 +1,33 @@
 #!/usr/bin/make -f
+# The bundle in usr/share/blankon-edge-monitoring/offline is shipped as
+# fetched: its binaries are not stripped or scanned for library
+# dependencies (they come with their own, in the bundled repository).
+BUNDLE := usr/share/blankon-edge-monitoring/offline
 
 %:
 	dh $@
 
+# The bundle is fetched during the build (network needed): see
+# offline/fetch-bundle.sh. build.sh links a kept copy in offline-bundle.
+override_dh_auto_build:
+	[ -f offline-bundle/VERSIONS ] || bash offline/fetch-bundle.sh offline-bundle
+
+# The bundle is mostly compressed packages already.
+override_dh_builddeb:
+	dh_builddeb -- -Zgzip
+
 # The units are only enabled by blankon-edge-monitoring-setup, on request.
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade
+
+override_dh_strip:
+	dh_strip -X$(BUNDLE)
+
+override_dh_dwz:
+	dh_dwz -X$(BUNDLE)
+
+override_dh_shlibdeps:
+	dh_shlibdeps -X$(BUNDLE)
+
+override_dh_fixperms:
+	dh_fixperms -X$(BUNDLE)

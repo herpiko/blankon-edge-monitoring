@@ -1,17 +1,29 @@
-blankon-edge-monitoring (0.6.2) sinambung; urgency=medium
+blankon-edge-monitoring-offline (0.6.3) sinambung; urgency=medium
 
-  * Version bump, together with blankon-edge-monitoring-offline 0.6.2.
+  * debian/ is now the offline packaging on this branch (the online
+    package is built from main), so irgsh builds
+    blankon-edge-monitoring-offline here.
+  * The bundle is fetched during the package build (debian/rules runs
+    offline/fetch-bundle.sh): no root needed, a private apt configuration
+    instead of the system's, tools from Build-Depends.
+  * Versions of Uptime Kuma and Mikhmon come from git ls-remote instead of
+    GitHub's API, which refused unauthenticated requests.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 03:00:00 +0700
+
+blankon-edge-monitoring-offline (0.6.2) sinambung; urgency=medium
+
+  * Version bump, together with blankon-edge-monitoring 0.6.2.
 
  -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 02:30:00 +0700
 
-blankon-edge-monitoring (0.6.1) sinambung; urgency=medium
+blankon-edge-monitoring-offline (0.6.1) sinambung; urgency=medium
 
-  * Version bump, together with blankon-edge-monitoring-offline 0.6.1.
-    No change in the setup tool since 0.6.0.
+  * Version bump, together with blankon-edge-monitoring 0.6.1.
 
  -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 02:00:00 +0700
 
-blankon-edge-monitoring (0.6.0) sinambung; urgency=medium
+blankon-edge-monitoring-offline (0.6.0) sinambung; urgency=medium
 
   * New package blankon-edge-monitoring-offline (debian-offline/,
     build-offline.sh): every service bundled, so setup installs with no
@@ -21,111 +33,3 @@ blankon-edge-monitoring (0.6.0) sinambung; urgency=medium
     repositories, FTL and blocklist from it, Uptime Kuma comes ready built.
 
  -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 01:00:00 +0700
-
-blankon-edge-monitoring (0.5.4) sinambung; urgency=medium
-
-  * ntopng: refuse passwords its login page cannot submit (fewer than 5
-    or more than 128 characters, or characters beyond Latin-1) when the
-    password is for ntopng; such a password was set but could never be
-    typed in.
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Fri, 11 Dec 2026 00:10:00 +0700
-
-blankon-edge-monitoring (0.5.3) sinambung; urgency=medium
-
-  * When Unbound moves behind Pi-hole to free port 53, Pi-hole's upstream
-    DNS is always prefilled with it (an earlier answer in the same run
-    took precedence).
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 23:59:00 +0700
-
-blankon-edge-monitoring (0.5.2) sinambung; urgency=medium
-
-  * Pi-hole and port 53: free the port automatically at install. Setup's
-    own Unbound moves behind Pi-hole (127.0.0.1#5335, Pi-hole's upstream);
-    any other service there is stopped and disabled. Only Docker and
-    systemd-resolved are left alone (setup explains instead).
-  * systemd-resolved's stub listed as 127.0.0.53%lo:53 counted as
-    "something answers DNS on port 53"; it no longer does.
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 23:30:00 +0700
-
-blankon-edge-monitoring (0.5.1) sinambung; urgency=medium
-
-  * Any password is accepted again. A password Uptime Kuma's own setup
-    would call too weak is written into Kuma's database directly, with
-    Kuma's own code (Kuma is restarted for that).
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 23:00:00 +0700
-
-blankon-edge-monitoring (0.5.0) sinambung; urgency=medium
-
-  * One admin account: when several of Mikhmon, Uptime Kuma, Pi-hole and
-    ntopng are installed, ask once for a user name and password (or
-    choose one per service). Uptime Kuma's account is created at install
-    (no first-visit setup page); ntopng's admin gets the password instead
-    of admin / admin, and another user name is added as an administrator.
-    Passwords need 8 characters of two kinds, as Uptime Kuma requires.
-  * Pi-hole's admin password was never set: BlankOn's sudo secure_path
-    leaves out /usr/local/bin, where Pi-hole puts "pihole". Setup adds
-    /usr/local/sbin and /usr/local/bin to its PATH. Pi-hole installed by
-    earlier versions has no password; set one under Change settings.
-  * Installer order: Mikhmon, Uptime Kuma, Pi-hole and ntopng (checked at
-    first), then Unbound, fail2ban, cloudflared, Docker and MRTG.
-  * Mikhmon: the hotspot name and DNS name (voucher settings) are no
-    longer asked; Mikhmon is used to monitor traffic.
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 22:00:00 +0700
-
-blankon-edge-monitoring (0.4.0) sinambung; urgency=medium
-
-  * Static address: when Pi-hole's or Unbound's interface got its address
-    from DHCP, offer to set a static address (address, mask, gateway, DNS)
-    through a systemd-networkd file. Applied in a unit of its own; back to
-    DHCP when the gateway does not answer within 30 seconds.
-  * "cmd | grep -q" under pipefail could report no match when grep exits
-    before cmd has written everything; grep now reads a process
-    substitution.
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 21:00:00 +0700
-
-blankon-edge-monitoring (0.3.0) sinambung; urgency=medium
-
-  * New services:
-    - Unbound: a private recursive DNS resolver, either behind Pi-hole on
-      127.0.0.1#5335 (Pi-hole is pointed at it) or as the network's DNS
-      server on port 53.
-    - ntopng Community: network traffic analysis, from ntop's repository.
-    - fail2ban: bans addresses guessing SSH passwords (attempts, ban time
-      and never-banned networks asked; unbanning from Change settings).
-    - cloudflared: a Cloudflare Tunnel from its token, from Cloudflare's
-      repository, run by blankon-cloudflared.service.
-    - Docker Engine, CLI and Compose from the archive, with the users who
-      may use docker.
-  * Each new service has its own Change settings screen.
-  * Dialog heights follow the number of services and the terminal size.
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 15:00:00 +0700
-
-blankon-edge-monitoring (0.2.0) sinambung; urgency=medium
-
-  * New service: Mikhmon (MikroTik hotspot monitor), with its admin account
-    and optionally a first router set up from the TUI.
-  * New "Change settings" screen: reads the current settings of installed
-    services and changes them in place (ports, Pi-hole DNS, interface and
-    password, Mikhmon admin, MRTG devices) without reinstalling.
-  * Pi-hole: upstream DNS prefilled with 1.1.1.1; "/" redirects to /admin/.
-  * Uptime Kuma: npm from its release tarball instead of Debian's npm.
-  * Packages installed by the tool are tracked in one list, so a package
-    shared by two services (lighttpd) stays while one of them remains.
-  * MRTG is listed last.
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Thu, 10 Dec 2026 00:47:00 +0700
-
-blankon-edge-monitoring (0.1.0) sinambung; urgency=medium
-
-  * Initial release: blankon-edge-monitoring-setup installs, enables,
-    disables and removes Pi-hole, Uptime Kuma and MRTG as plain systemd
-    services.
-
- -- BlankOn Developers <blankon-dev@googlegroups.com>  Wed, 09 Dec 2026 10:00:00 +0700
